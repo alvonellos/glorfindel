@@ -23,6 +23,11 @@ The first version, 0.1.0.
 - Checks of browsers, startup items, scheduled tasks, firewall, DNS, remote access
   tools and the power plan.
 - Quarantine with confirmation and restore, and database export.
+- `glorfindel remediate`: list, tick, quarantine, restore, purge and recover flagged
+  files. Without `--yes` it only shows what it would do. A copy of the program named
+  `aragorn` starts in this mode.
+- End-to-end tests with fake services on Windows, Linux and Mac, a weekly full drive
+  scan, and a detection test for virtual machines (`docs/testing/vm-detection.md`).
 - Pairing of several computers, with one elected server.
 - Local API, terminal interface and command line.
 

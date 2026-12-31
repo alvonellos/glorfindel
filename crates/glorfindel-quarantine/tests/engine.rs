@@ -553,6 +553,29 @@ fn recover_skips_a_blocked_item_and_repairs_the_others() {
     assert_eq!(fs::read(&b).unwrap(), b"2");
 }
 
+#[test]
+fn a_restore_that_was_cut_short_can_be_repeated() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    engine.quarantine(id, &yes(id)).unwrap();
+    // Cut short while writing.
+    let temp = lab.root().join(format!(".glorfindel-restore-{id}"));
+    fs::write(&temp, b"half").unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), b"x");
+    // It might not be ours, so it is never deleted.
+    assert_eq!(fs::read(&temp).unwrap(), b"half");
+
+    // Cut short after the file was back, before that was written down.
+    lab.store.set_selected(id, true).unwrap();
+    engine.quarantine(id, &yes(id)).unwrap();
+    fs::write(&p, b"x").unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(lab.state(id), State::Restored);
+    assert_eq!(fs::read_dir(lab.root().join("vault")).unwrap().count(), 0);
+}
+
 struct Answer(Option<bool>);
 
 impl TrustCheck for Answer {

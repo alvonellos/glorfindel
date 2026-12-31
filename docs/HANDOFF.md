@@ -21,7 +21,8 @@ Read this first when taking over. Update it in the pull request that changes the
 ## Next
 
 1. Merge the pull requests into `main`, then require the CI gate.
-2. Run on a real Windows computer and in a virtual machine with test malware.
+2. Run on a real Windows computer and in a virtual machine with test malware, following
+   `docs/testing/vm-detection.md`.
 3. Run the live VirusTotal test from `main`.
 4. Release 0.1.0.
 5. Then: the removal rule, folder markers, a separate activity log, and 0.2 with several
@@ -30,7 +31,8 @@ Read this first when taking over. Update it in the pull request that changes the
 ## Not proven yet
 
 - Nothing has run on a real Windows computer, only on GitHub's machines.
-- No scan of a million files has been timed.
+- Scanning is not fast yet: a GitHub Windows machine with 1.25 million files (157 GiB)
+  took 96 minutes the first time and 6 minutes the second.
 - No epoch has received a real public timestamp. The format matches the official tool.
 - Release signing has never run, because there is no certificate.
 

@@ -90,6 +90,30 @@ impl SecretStore for OsStore {
     }
 }
 
+/// The same made-up key for every source, so that a test never uses a real one.
+#[cfg(feature = "fake-services")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DummyKeys;
+
+#[cfg(feature = "fake-services")]
+impl SecretStore for DummyKeys {
+    fn get(&self, _: SourceId) -> Result<Option<ApiKey>, SecretError> {
+        ApiKey::new("dummy-key").map(Some)
+    }
+
+    fn set(&self, _: SourceId, _: &ApiKey) -> Result<(), SecretError> {
+        Err(SecretError::Store("this is a test build".into()))
+    }
+}
+
+/// Where the programs find their keys.
+#[cfg(all(feature = "keyring", not(feature = "fake-services")))]
+pub const KEYS: OsStore = OsStore;
+
+/// Where the programs find their keys: never the real ones in a test build.
+#[cfg(feature = "fake-services")]
+pub const KEYS: DummyKeys = DummyKeys;
+
 #[cfg(test)]
 mod tests {
     use super::*;

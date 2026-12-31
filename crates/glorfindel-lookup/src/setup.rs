@@ -33,6 +33,34 @@ fn limiter(
         .map_err(|e| format!("{} quota file: {e}", source.name()))
 }
 
+/// The address to use for `source`: the real one, in every normal build.
+#[cfg(not(feature = "fake-services"))]
+fn address(_: SourceId, real: &str) -> Result<String, String> {
+    Ok(real.to_owned())
+}
+
+/// The address to use for `source`: a fake on this computer, never the real one.
+///
+/// NOTE(2026-12-31, Claude): the end-to-end tests run the real program, so it
+/// needs a way to reach a fake server. A setting would let malware redirect
+/// lookups and hide itself, so this exists only behind a feature that release
+/// builds refuse. Without the variable it points at a closed port, so that a
+/// test can never spend real quota by accident.
+#[cfg(feature = "fake-services")]
+fn address(source: SourceId, _real: &str) -> Result<String, String> {
+    let base = std::env::var("GLORFINDEL_FAKE_SERVICES");
+    fake_address(source, base.as_deref().unwrap_or("http://127.0.0.1:1"))
+}
+
+#[cfg(feature = "fake-services")]
+fn fake_address(source: SourceId, base: &str) -> Result<String, String> {
+    let port = base.strip_prefix("http://127.0.0.1:");
+    match port.map(str::parse::<u16>) {
+        Some(Ok(port)) => Ok(format!("http://127.0.0.1:{port}/{}", source.name())),
+        _ => Err(format!("{base}: fake services must be on 127.0.0.1")),
+    }
+}
+
 /// Assemble the engine. Quota counters are kept in `state_dir`, which must
 /// exist. Nothing is sent until a lookup is made.
 pub fn build(
@@ -48,7 +76,7 @@ pub fn build(
     let mut keyless = Vec::new();
     let mut virustotal = None;
     let key = |id| keys.get(id).map_err(|e| e.to_string());
-    let http = |url| Http::new(url).map_err(|e| e.to_string());
+    let http = |id, real| Http::new(&address(id, real)?).map_err(|e| e.to_string());
 
     #[cfg(feature = "nsrl")]
     {
@@ -74,7 +102,7 @@ pub fn build(
         let id = SourceId::MalwareBazaar;
         match key(id)? {
             Some(k) => {
-                let source = MalwareBazaar::new(http(MalwareBazaar::URL)?, k);
+                let source = MalwareBazaar::new(http(id, MalwareBazaar::URL)?, k);
                 let limit = limiter(state_dir, id, &config.malwarebazaar)?;
                 engine = engine.with_source(source, limit);
             }
@@ -83,14 +111,14 @@ pub fn build(
     }
     if config.circl.enabled {
         let limit = limiter(state_dir, SourceId::Circl, &config.circl)?;
-        engine = engine.with_source(Circl::new(http(Circl::URL)?), limit);
+        engine = engine.with_source(Circl::new(http(SourceId::Circl, Circl::URL)?), limit);
     }
     if config.virustotal.enabled {
         let id = SourceId::VirusTotal;
         match key(id)? {
             Some(k) => {
                 let threshold = config.malicious_threshold;
-                let source = VirusTotal::new(http(VirusTotal::URL)?, k, threshold);
+                let source = VirusTotal::new(http(id, VirusTotal::URL)?, k, threshold);
                 let limit = limiter(state_dir, id, &config.virustotal)?;
                 virustotal = Some(source.clone());
                 engine = engine.with_source(source, limit);
@@ -169,5 +197,29 @@ mod tests {
             ..Config::default()
         };
         assert!(built(&config, true).is_err());
+    }
+
+    #[cfg(not(feature = "fake-services"))]
+    #[test]
+    fn normal_builds_use_the_real_services() {
+        let real = address(SourceId::VirusTotal, VirusTotal::URL).unwrap();
+        assert_eq!(real, "https://www.virustotal.com/api/v3");
+    }
+
+    #[cfg(feature = "fake-services")]
+    #[test]
+    fn fake_services_can_only_be_on_this_computer() {
+        let ok = fake_address(SourceId::Circl, "http://127.0.0.1:8080").unwrap();
+        assert_eq!(ok, "http://127.0.0.1:8080/circl");
+        for bad in [
+            "",
+            "https://example.com",
+            "http://127.0.0.1",
+            "http://127.0.0.1:80@example.com",
+            "http://127.0.0.1:80/x",
+            "http://127.0.0.1.example.com:80",
+        ] {
+            assert!(fake_address(SourceId::Circl, bad).is_err(), "{bad}");
+        }
     }
 }

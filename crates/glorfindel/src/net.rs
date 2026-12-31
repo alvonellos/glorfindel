@@ -25,7 +25,7 @@ use glorfindel_core::ledger::Event as LedgerEvent;
 use glorfindel_core::store::Store;
 use glorfindel_core::verdict::{Opinion, State};
 use glorfindel_lookup::core_bridge::{LedgerJournal, opinion};
-use glorfindel_lookup::secrets::OsStore;
+use glorfindel_lookup::secrets::KEYS;
 use glorfindel_lookup::{FileKind, Hash, RequestLog, setup};
 use glorfindel_net::config::NetConfig;
 use glorfindel_net::identity::Identity;
@@ -467,7 +467,7 @@ fn sources(folder: PathBuf) -> Judge {
         let requests =
             RequestLog::open(&folder.join("lookup-requests.jsonl")).map_err(|e| e.to_string())?;
         let journal = LedgerJournal::new(store.clone(), requests);
-        let setup = setup::build(&config, &folder, &OsStore, journal)?;
+        let setup = setup::build(&config, &folder, &KEYS, journal)?;
         let sha256 = hex(&record.sha256);
         let hash: Hash = sha256.parse().map_err(|_| "bad hash".to_owned())?;
         let report = setup.engine.lookup(&hash, FileKind::Executable);

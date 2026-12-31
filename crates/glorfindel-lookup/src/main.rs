@@ -46,20 +46,20 @@ fn scan(file: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "keyring")]
+#[cfg(any(feature = "keyring", feature = "fake-services"))]
 fn store() -> Option<impl SecretStore> {
-    Some(glorfindel_lookup::secrets::OsStore)
+    Some(glorfindel_lookup::secrets::KEYS)
 }
 
-#[cfg(not(feature = "keyring"))]
+#[cfg(not(any(feature = "keyring", feature = "fake-services")))]
 fn store() -> Option<NoStore> {
     None
 }
 
-#[cfg(not(feature = "keyring"))]
+#[cfg(not(any(feature = "keyring", feature = "fake-services")))]
 struct NoStore;
 
-#[cfg(not(feature = "keyring"))]
+#[cfg(not(any(feature = "keyring", feature = "fake-services")))]
 impl SecretStore for NoStore {
     fn get(&self, _: SourceId) -> Result<Option<ApiKey>, glorfindel_lookup::secrets::SecretError> {
         Ok(None)

@@ -1433,6 +1433,7 @@ dependencies = [
  "glorfindel-core",
  "glorfindel-lookup",
  "glorfindel-net",
+ "glorfindel-quarantine",
  "postcard",
  "rpassword",
  "rusqlite",

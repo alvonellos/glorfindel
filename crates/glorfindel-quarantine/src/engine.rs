@@ -190,8 +190,15 @@ impl<'a> Engine<'a> {
         ok.require(id)?;
         let item = self.expect(id, State::Quarantined)?;
         let sealed = self.vault_entry(&item)?;
-        if fs::symlink_metadata(&item.path).is_ok() {
-            return Err(Error::WouldOverwrite(item.path));
+        if let Ok(there) = fs::symlink_metadata(&item.path) {
+            // A crash right after the last restore leaves the file back in place
+            // with the row not updated. Finish that instead of refusing for good.
+            if !there.is_file() || vault::sha256_file(&item.path)? != item.sha256 {
+                return Err(Error::WouldOverwrite(item.path));
+            }
+            self.store.finish(id, State::Restored, None)?;
+            remove(&sealed)?;
+            return self.log(&item, Action::Restored, "it was already back");
         }
         let parent = item.path.parent().unwrap_or(Path::new("."));
         // The row could have been edited, so check before creating anything.
@@ -199,7 +206,7 @@ impl<'a> Engine<'a> {
         fs::create_dir_all(parent)?;
         // And again now that any links in the parent can be resolved.
         self.resolve(&item.path)?;
-        let temp = parent.join(format!(".glorfindel-restore-{id}"));
+        let temp = free_name(parent, &format!(".glorfindel-restore-{id}"));
         self.log(&item, Action::RestoreStart, "")?;
         vault::unseal(&sealed, &temp, &item.sha256)?;
         if let Err(e) = publish(&temp, &item.path) {
@@ -370,6 +377,18 @@ impl<'a> Engine<'a> {
         })?;
         Ok(())
     }
+}
+
+/// `name` in `folder`, or with a number if that is taken. A file from a restore
+/// that was cut short is left alone, because it could also be someone else's.
+fn free_name(folder: &Path, name: &str) -> PathBuf {
+    let mut path = folder.join(name);
+    let mut n = 0u32;
+    while fs::symlink_metadata(&path).is_ok() {
+        n += 1;
+        path = folder.join(format!("{name}.{n}"));
+    }
+    path
 }
 
 /// The temporary name beside the original during a move.

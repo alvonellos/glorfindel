@@ -13,7 +13,7 @@ use glorfindel_core::store::Store;
 use glorfindel_core::verdict::State;
 use glorfindel_lookup::config::Config;
 use glorfindel_lookup::core_bridge::{LedgerJournal, resolve_pending, work_remains};
-use glorfindel_lookup::secrets::{ApiKey, OsStore, SecretStore};
+use glorfindel_lookup::secrets::{ApiKey, KEYS, SecretStore};
 use glorfindel_lookup::sources::{HashList, Http, VirusTotal};
 use glorfindel_lookup::submit::{self, Consent};
 use glorfindel_lookup::{RequestLog, SourceId, Verdict, setup};
@@ -39,7 +39,7 @@ pub fn set_key(source: KeyedSource) -> Result<u8, Error> {
     };
     // Never taken from the command line, so it stays out of shell history.
     let raw = rpassword::prompt_password("API key: ").map_err(failed)?;
-    store_key(source, &raw, &OsStore)
+    store_key(source, &raw, &KEYS)
 }
 
 fn store_key(source: SourceId, raw: &str, keys: &dyn SecretStore) -> Result<u8, Error> {
@@ -186,7 +186,10 @@ pub fn upload(store: Store, file: &Path, out: &mut dyn Write) -> Result<io::Resu
             "upload only works when a person runs it in a terminal",
         ));
     }
-    let key = OsStore
+    if cfg!(feature = "fake-services") {
+        return Err(failed("this is a test build, which never uploads"));
+    }
+    let key = KEYS
         .get(SourceId::VirusTotal)
         .map_err(failed)?
         .ok_or_else(|| failed("no API key, run: glorfindel set-key virustotal"))?;

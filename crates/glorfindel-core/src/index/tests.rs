@@ -417,6 +417,8 @@ fn one_bad_opinion_makes_a_detection() {
     let all = found(index.detections(10).unwrap());
     assert_eq!(all, ["/bad", "/bad copy", "/doubtful"]);
     assert_eq!(index.detections(1).unwrap().len(), 1);
+    let every = index.detections(i64::MAX as usize).unwrap();
+    assert_eq!(every.len(), all.len(), "the largest limit means every file");
 }
 
 #[test]

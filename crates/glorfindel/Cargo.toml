@@ -11,6 +11,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Tests only: `check` talks to a fake server on this computer, with a dummy key.
+fake-services = ["glorfindel-lookup/fake-services"]
+
+[[test]]
+name = "journey"
+required-features = ["fake-services"]
+
 [dependencies]
 clap.workspace = true
 glorfindel-core.workspace = true
@@ -19,6 +27,7 @@ glorfindel-checks = { path = "../glorfindel-checks" }
 glorfindel-lookup = { path = "../glorfindel-lookup" }
 serde_json.workspace = true
 rpassword = "7"
+glorfindel-quarantine = { path = "../glorfindel-quarantine" }
 glorfindel-net = { path = "../glorfindel-net" }
 blake3.workspace = true
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }

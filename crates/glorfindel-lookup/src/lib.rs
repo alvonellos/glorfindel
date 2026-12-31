@@ -19,6 +19,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(all(feature = "fake-services", not(debug_assertions)))]
+compile_error!("fake-services is for tests and must never be in a release build");
+
 pub mod config;
 pub mod core_bridge;
 mod engine;

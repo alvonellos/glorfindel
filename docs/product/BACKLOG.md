@@ -12,7 +12,7 @@ Every item also needs: tests (at least one test line per code line), docs, chang
 | 3 | Store the VirusTotal key and look up hashes only | Key is entered once, kept in the OS credential store, absent from repo, logs and binary; a test proves only hashes leave | Lookup crate built; never run against the live service |
 | 4 | Other sources: CIRCL hashlookup, NSRL, MalwareBazaar, ClamAV | Each verdict names its source; a known hash uses no VirusTotal quota; limits come from a config file | Built except licence check for ClamAV data |
 | 5 | Terminal interface on real data | A first-time user can set the key, scan, and name the bad files without reading docs | Sample data only; API wiring in progress |
-| 6 | After-actions and quarantine with confirmation | Nothing moves without a confirm that lists the paths; hash is rechecked first; restore returns the file intact; every action is in the ledger | Built, not wired in |
+| 6 | After-actions and quarantine with confirmation | Nothing moves without a confirm that lists the paths; hash is rechecked first; restore returns the file intact; every action is in the ledger | Built: `glorfindel remediate` |
 | 7 | System checks report (browsers, startup, scheduled tasks, firewall, power), read only | One screen lists findings and also what was NOT checked | Crate built, not wired in; no screen; Safari and some Firefox checks missing |
 | 8 | Real Windows acceptance run and detection test in a VM | EICAR and samples in a private VM are flagged; a full drive scan finishes; speed recorded | Nobody owns this |
 
