@@ -206,12 +206,8 @@ impl<'a> Engine<'a> {
         fs::create_dir_all(parent)?;
         // And again now that any links in the parent can be resolved.
         self.resolve(&item.path)?;
-        let temp = parent.join(format!(".glorfindel-restore-{id}"));
+        let temp = free_name(parent, &format!(".glorfindel-restore-{id}"));
         self.log(&item, Action::RestoreStart, "")?;
-        // Left by a restore that was cut short. The vault still has the file.
-        if fs::symlink_metadata(&temp).is_ok() {
-            remove(&temp)?;
-        }
         vault::unseal(&sealed, &temp, &item.sha256)?;
         if let Err(e) = publish(&temp, &item.path) {
             let _ = fs::remove_file(&temp);
@@ -377,6 +373,18 @@ impl<'a> Engine<'a> {
         })?;
         Ok(())
     }
+}
+
+/// `name` in `folder`, or with a number if that is taken. A file from a restore
+/// that was cut short is left alone, because it could also be someone else's.
+fn free_name(folder: &Path, name: &str) -> PathBuf {
+    let mut path = folder.join(name);
+    let mut n = 0u32;
+    while fs::symlink_metadata(&path).is_ok() {
+        n += 1;
+        path = folder.join(format!("{name}.{n}"));
+    }
+    path
 }
 
 /// The temporary name beside the original during a move.

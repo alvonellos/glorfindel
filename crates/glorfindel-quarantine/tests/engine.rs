@@ -564,7 +564,8 @@ fn a_restore_that_was_cut_short_can_be_repeated() {
     fs::write(&temp, b"half").unwrap();
     engine.restore(id, &yes(id)).unwrap();
     assert_eq!(fs::read(&p).unwrap(), b"x");
-    assert!(!temp.exists());
+    // It might not be ours, so it is never deleted.
+    assert_eq!(fs::read(&temp).unwrap(), b"half");
 
     // Cut short after the file was back, before that was written down.
     lab.store.set_selected(id, true).unwrap();

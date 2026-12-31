@@ -21,8 +21,9 @@ use glorfindel_quarantine::{
     AuditEvent, AuditLog, Confirmation, Engine, Finding, Item, Protection, State, Verdict,
 };
 
-/// Files flagged in one go. More are picked up the next time.
-const FLAG_LIMIT: usize = 10_000;
+/// No limit: the order never changes, so any limit would hide the same files
+/// every time.
+const FLAG_LIMIT: usize = i64::MAX as usize;
 
 /// What `glorfindel remediate` can do. With none of these it shows the list.
 #[derive(Clone, Debug, clap::Subcommand)]
