@@ -22,7 +22,7 @@
 //! # Ok(())
 //! # }
 //! ```
-// 2026-12-31 Claude (for Alex): adapter between glorfindel-api and glorfindel-core.
+// 2026-12-31 Claude (for alvonellos): adapter between glorfindel-api and glorfindel-core.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -384,3 +384,37 @@ fn requests_are_counted_per_source_and_time() {
     assert_eq!(index.requests_since("vt", 2).unwrap(), 2);
     assert_eq!(index.requests_since("nobody", 0).unwrap(), 0);
 }
+
+#[test]
+fn one_bad_opinion_makes_a_detection() {
+    let mut index = index();
+    let sha256 = |contents: &[u8]| hash_reader(contents).unwrap().digests.sha256;
+    let opinion = |contents: &[u8], source: &str, state| {
+        Event::Verdict(Opinion {
+            sha256: sha256(contents),
+            source: source.into(),
+            state,
+            detail: String::new(),
+            license: String::new(),
+            checked: 0,
+        })
+    };
+    let paths = ["/doubtful", "/fine", "/bad", "/bad copy", "/unasked"];
+    let contents: [&[u8]; 5] = [b"1", b"2", b"3", b"3", b"4"];
+    let mut events: Vec<_> = paths
+        .iter()
+        .zip(contents)
+        .map(|(p, c)| file(p, c))
+        .collect();
+    events.extend([
+        opinion(b"1", "a", State::Suspicious),
+        opinion(b"2", "a", State::Known),
+        opinion(b"3", "a", State::Malicious),
+        opinion(b"3", "b", State::NoDetections),
+        opinion(b"gone", "a", State::Malicious),
+    ]);
+    apply(&mut index, events);
+    let all = found(index.detections(10).unwrap());
+    assert_eq!(all, ["/bad", "/bad copy", "/doubtful"]);
+    assert_eq!(index.detections(1).unwrap().len(), 1);
+}

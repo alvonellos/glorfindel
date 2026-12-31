@@ -1,0 +1,17 @@
+# glorfindel hash lookup settings. API keys do NOT go here; run
+#   glorfindel-lookup set-key virustotal
+skip_virustotal_for_known = true
+malicious_threshold = 3
+# nsrl_database = "D:/nsrl/RDS_modern_minimal.db"
+
+[virustotal]
+enabled = true
+limit = { per_minute = 4, per_day = 500 }    # free public API quota
+
+[malwarebazaar]
+enabled = true
+limit = { per_minute = 30, per_day = 2000 }  # fair use, no published number
+
+[circl]
+enabled = true
+limit = { per_minute = 60, per_day = 5000 }  # public service, be polite

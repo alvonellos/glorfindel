@@ -1,0 +1,17 @@
+# 2026-12-31 (Claude, for alvonellos): read-only system checks, kept free of the core crates so it can be built and tested alone.
+[package]
+name = "glorfindel-checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Browser, startup, firewall and power checks for glorfindel"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+plist = "1"
+
+[lints]
+workspace = true

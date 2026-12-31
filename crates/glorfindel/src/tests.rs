@@ -18,6 +18,10 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    fn data_folder(&self) -> &std::path::Path {
+        self.data.path()
+    }
+
     fn settings(&self, text: &str) {
         fs::write(self.data.path().join("glorfindel.toml"), text).unwrap();
     }
@@ -276,4 +280,70 @@ fn dates_are_right_across_leap_years() {
 #[test]
 fn there_is_a_default_data_folder() {
     assert!(default_data_dir().unwrap().ends_with("glorfindel"));
+}
+
+#[test]
+fn anchoring_seals_the_ledger_but_needs_a_finished_part() {
+    let s = setup();
+    let nowhere = ["--calendar", "http://127.0.0.1:1"];
+    let (code, text) = s.run(&["anchor", nowhere[0], nowhere[1]]);
+    assert_eq!((code, text.contains("Use --seal")), (1, true), "{text}");
+    s.write("a", "abc");
+    s.scan();
+    let (code, text) = s.run(&["anchor", "--seal", nowhere[0], nowhere[1]]);
+    assert_eq!((code, text.contains("waiting      1")), (1, true), "{text}");
+    assert!(s.data.path().join("ledger/00000000.seal").is_file());
+    assert!(s.run(&["verify"]).1.contains("epochs   2"));
+}
+
+const SOURCES_OFF: &str = "[virustotal]\nenabled = false\nlimit = { per_minute = 1, per_day = 1 }\n\
+[circl]\nenabled = false\nlimit = { per_minute = 1, per_day = 1 }\n\
+[malwarebazaar]\nenabled = false\nlimit = { per_minute = 1, per_day = 1 }\n";
+
+/// Scan one script, then point `check` at an NSRL database holding `listed`.
+/// Everything stays on this computer.
+fn check_offline(listed: impl Fn(&str) -> String) -> (u8, String) {
+    let setup = setup();
+    let script = setup.write("tool.sh", "#!/bin/sh\necho hello\n");
+    setup.scan();
+    let (_, shown) = setup.run(&["lookup", &script]);
+    let sha256 = shown
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("sha256"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let data = TempDir::new().unwrap();
+    let database = data.path().join("rds.db");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch("CREATE TABLE FILE (file_name TEXT, md5 TEXT, sha1 TEXT, sha256 TEXT)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO FILE VALUES ('tool', '', '', ?1)",
+        [listed(&sha256)],
+    )
+    .unwrap();
+    // The data folder is the one the other commands use.
+    let folder = setup.data_folder();
+    let text = format!("nsrl_database = '{}'\n{SOURCES_OFF}", database.display());
+    fs::write(folder.join("lookup.toml"), text).unwrap();
+    let first = setup.run(&["check"]);
+    let (_, after) = setup.run(&["lookup", &script]);
+    assert!(after.contains("verdict  nsrl:"), "{after}");
+    assert_eq!(setup.run(&["check"]).1, "0 looked up.\n");
+    first
+}
+
+#[test]
+fn check_records_what_a_source_says() {
+    let (code, out) = check_offline(str::to_uppercase);
+    assert_eq!(code, 0);
+    assert!(out.contains("Known") && out.contains("tool.sh"), "{out}");
+    assert!(out.ends_with("1 looked up.\n"), "{out}");
+}
+
+#[test]
+fn check_never_calls_an_unlisted_file_clean() {
+    let (_, out) = check_offline(|_| "0".repeat(64));
+    assert!(out.contains("Unknown"), "{out}");
 }

@@ -32,7 +32,7 @@
 //! # Ok(())
 //! # }
 //! ```
-// 2026-12-31 Claude (for Alex): first version of the local API.
+// 2026-12-31 Claude (for alvonellos): first version of the local API.
 
 pub mod auth;
 pub mod backend;

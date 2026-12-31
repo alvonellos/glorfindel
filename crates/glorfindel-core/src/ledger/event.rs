@@ -101,6 +101,24 @@ pub enum Event {
         /// What was asked about, usually a SHA-256.
         subject: String,
     },
+    /// Something was done, or tried, about a file: flagged, quarantined, restored
+    /// or deleted. Added on 2026-12-31 for the owner's quarantine feature.
+    Remediation {
+        /// Identifier that links the steps taken about one file.
+        item: String,
+        /// What was done, such as `quarantine`.
+        action: String,
+        /// Encoded path of the file.
+        path: String,
+        /// SHA-256 of the file at that moment.
+        sha256: String,
+        /// Who asked for it, such as `user` or the name of a source.
+        source: String,
+        /// Why it was done.
+        reason: String,
+        /// How it went, including any error.
+        detail: String,
+    },
     /// A free-text remark for the history.
     Note {
         /// The remark.

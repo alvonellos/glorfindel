@@ -13,6 +13,10 @@ workspace = true
 [dependencies]
 clap.workspace = true
 glorfindel-core.workspace = true
+ureq.workspace = true
+glorfindel-lookup = { path = "../glorfindel-lookup" }
+rpassword = "7"
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

@@ -48,6 +48,9 @@ pub enum Error {
     /// The configuration file is not valid.
     #[error("configuration: {0}")]
     Config(String),
+    /// A public timestamp could not be made.
+    #[error("timestamp: {0}")]
+    Timestamp(&'static str),
 }
 
 impl Error {

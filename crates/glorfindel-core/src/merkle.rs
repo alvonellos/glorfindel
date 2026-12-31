@@ -37,7 +37,7 @@ fn branch(left: &Node, right: &Node) -> Node {
 /// tree.push(leaf(b"only"));
 /// assert_eq!(tree.root(), leaf(b"only"));
 /// ```
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Builder {
     /// Complete subtrees, largest first, with their heights.
     peaks: Vec<(u32, Node)>,
