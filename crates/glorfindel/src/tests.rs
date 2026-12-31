@@ -496,3 +496,21 @@ fn a_folder_with_a_foreign_file_is_reported() {
     assert!(code == 1 && text.contains("not ours"), "{text}");
     assert!(s.run(&["verify"]).1.contains("intact"));
 }
+
+#[test]
+fn an_excluded_folder_gets_no_marker_even_if_it_was_scanned_before() {
+    let s = setup();
+    let secret = s.files.path().join("private");
+    fs::create_dir(&secret).unwrap();
+    fs::write(secret.join("a.txt"), "abc").unwrap();
+    s.write("b.txt", "abcd");
+    assert_eq!(s.scan().0, 0);
+    s.settings(&format!(
+        "discover = false\nhot_folders = []\nexclude = ['{}']",
+        secret.display()
+    ));
+    let folder = s.files.path().to_str().unwrap().to_owned();
+    let (_, text) = s.run(&["scan", &folder, "--markers"]);
+    assert!(text.contains("1 folders marked, 1 left out"), "{text}");
+    assert!(!secret.join(".glorfindel").exists());
+}

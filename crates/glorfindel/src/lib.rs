@@ -311,7 +311,7 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             }
             let shown = show_scan(&result, out);
             if markers && result.finished {
-                markers::write(&mut store, &roots, out)?;
+                markers::write(&mut store, &config, &roots, out)?;
             }
             shown
         }

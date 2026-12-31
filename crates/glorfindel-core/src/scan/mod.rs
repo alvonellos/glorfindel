@@ -125,20 +125,26 @@ pub fn run(
     Ok(progress)
 }
 
-fn rules(store: &Store, config: &Config, options: &Options) -> Rules {
+fn tidy_all(folders: &[PathBuf]) -> Vec<PathBuf> {
     // A setting may name a folder that doesn't exist here. That is harmless.
-    let tidy_all = |folders: &[PathBuf]| -> Vec<PathBuf> {
-        folders
-            .iter()
-            .map(|folder| tidy(folder).unwrap_or_else(|_| folder.clone()))
-            .collect()
-    };
+    folders
+        .iter()
+        .map(|folder| tidy(folder).unwrap_or_else(|_| folder.clone()))
+        .collect()
+}
+
+/// The folders that a scan never enters, at their true locations.
+pub fn excluded(store: &Store, config: &Config) -> Vec<PathBuf> {
     let mut exclude = tidy_all(&config.exclude);
     // Scanning our own ledger would make it change while being read.
     exclude.extend(tidy(store.folder()));
+    exclude
+}
+
+fn rules(store: &Store, config: &Config, options: &Options) -> Rules {
     Rules {
         hot: tidy_all(&config.hot_folders),
-        exclude,
+        exclude: excluded(store, config),
         full: options.full,
         rehash_after: i64::from(config.rehash_after_days) * 24 * 60 * 60 * 1000,
     }
