@@ -26,6 +26,8 @@ pub enum Action {
     Purged,
     /// The action was refused or failed.
     Failed,
+    /// About to repair an interrupted move.
+    RecoverStart,
     /// An interrupted move was repaired.
     Recovered,
 }

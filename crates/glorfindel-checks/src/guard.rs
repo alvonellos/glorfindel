@@ -297,6 +297,29 @@ fn conflicting_policy(ours: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Whether the policy is in place already, whoever put it there. A target that
+/// cannot be read counts as absent; `apply_one` then reports why.
+fn present(runner: &dyn CommandRunner, target: &Target) -> bool {
+    match &target.method {
+        Method::Manual(_) => false,
+        Method::Registry { key, data } => {
+            registry_values(runner, key).is_ok_and(|values| values.iter().any(|(_, d)| d == data))
+        }
+        Method::OwnFile { path, content } => {
+            existing(path).is_ok_and(|text| text.as_ref() == Some(content))
+        }
+        Method::FirefoxPolicy { path } => existing(path)
+            .ok()
+            .flatten()
+            .and_then(|text| parse_policies(path, &text).ok())
+            .is_some_and(|root| {
+                root.pointer("/policies/ExtensionSettings")
+                    .and_then(|s| s.get(FIREFOX_ID))
+                    .is_some()
+            }),
+    }
+}
+
 fn apply_one(runner: &dyn CommandRunner, target: &Target) -> Result<Outcome, String> {
     match &target.method {
         Method::Manual(how) => Ok(Outcome::Manual((*how).into())),
@@ -459,6 +482,12 @@ pub fn apply(
     let mut report = Vec::new();
     for target in targets {
         let fresh = !added.contains_key(target.name);
+        // Looked at before the journal is written. Otherwise a crash in between
+        // would leave somebody else's policy recorded as ours, for undo to delete.
+        if fresh && present(runner, target) {
+            report.push((target.name, Ok(Outcome::AlreadyThere)));
+            continue;
+        }
         if fresh {
             added.insert(target.name.into(), location(target));
         }

@@ -29,7 +29,17 @@ pub fn redact(text: &str) -> String {
     let net_user = lower.contains("net user ") || lower.contains("net.exe user ");
     let mysql = lower.contains("mysql") || lower.contains("mariadb");
     let sshpass = lower.contains("sshpass");
+    // The quote that is open where the current word starts.
+    let mut within: Option<char> = None;
     for word in text.split(' ') {
+        let outer = within;
+        for c in word.chars().filter(|c| matches!(c, '"' | '\'')) {
+            match within {
+                None => within = Some(c),
+                Some(open) if open == c => within = None,
+                Some(_) => {}
+            }
+        }
         if let Some(quote) = closing {
             if word.contains(quote) {
                 closing = None;
@@ -108,7 +118,9 @@ pub fn redact(text: &str) -> String {
         }
         // Connection strings and URL fragments carry several assignments in one word.
         if word.contains(';') || word.contains('#') {
-            out.push(redact_parts(word));
+            let (shown, open) = redact_parts(word, outer);
+            closing = open;
+            out.push(shown);
             continue;
         }
         if let Some((head, value)) = split_assignment(word)
@@ -119,7 +131,9 @@ pub fn redact(text: &str) -> String {
             )
         {
             // The quote may open before the name: "--password=two words"
-            closing = open_quote(value).or_else(|| open_quote(word));
+            closing = open_quote(value)
+                .or_else(|| open_quote(word))
+                .or(outer.filter(|q| !value.contains(*q)));
             out.push(format!(
                 "{head}{}<redacted>",
                 &word[head.len()..head.len() + 1]
@@ -131,20 +145,53 @@ pub fn redact(text: &str) -> String {
     out.join(" ")
 }
 
-/// Redacts each `name=value` between `;`, `&` and `#` separators.
-fn redact_parts(word: &str) -> String {
-    word.split_inclusive([';', '&', '#'])
-        .map(|part| {
-            let body = part.trim_end_matches([';', '&', '#']);
-            let tail = &part[body.len()..];
-            match split_assignment(body) {
-                Some((head, _)) if is_secret_name(&head.to_ascii_lowercase()) => {
-                    format!("{head}=<redacted>{tail}")
-                }
-                _ => format!("{}{tail}", redact_word(body)),
+/// Redacts each `name=value` between `;`, `&` and `#` separators. A quoted
+/// secret may contain separators itself. If it does not end in this word, the
+/// quote to wait for is returned too. `outer` is a quote opened in an earlier word.
+fn redact_parts(word: &str, outer: Option<char>) -> (String, Option<char>) {
+    let outer = outer.or_else(|| open_quote(word));
+    let mut out = String::new();
+    let mut rest = word;
+    while !rest.is_empty() {
+        let end = rest.find([';', '&', '#']).unwrap_or(rest.len());
+        let body = &rest[..end];
+        let secret =
+            split_assignment(body).filter(|(head, _)| is_secret_name(&head.to_ascii_lowercase()));
+        let Some((head, value)) = secret else {
+            out += &redact_word(body);
+            let after = (end + 1).min(rest.len());
+            out += &rest[end..after];
+            rest = &rest[after..];
+            continue;
+        };
+        out += head;
+        out += "=<redacted>";
+        // The quote opens with the value, or just before the name.
+        let quote = [value, head]
+            .iter()
+            .filter_map(|text| text.chars().next())
+            .find(|c| matches!(c, '"' | '\''));
+        let start = head.len() + 1 + usize::from(value.starts_with(['"', '\'']));
+        if let Some(quote) = quote {
+            let Some(close) = rest[start..].find(quote) else {
+                return (out, Some(quote));
+            };
+            rest = &rest[start + close + 1..];
+            // Anything glued to the closing quote is still part of the value.
+            rest = &rest[rest.find([';', '&', '#']).unwrap_or(rest.len())..];
+        } else {
+            rest = &rest[end..];
+            if rest.is_empty() {
+                // The value may go on after a space, up to the outer quote.
+                return (out, outer.filter(|q| !value.contains(*q)));
             }
-        })
-        .collect()
+        }
+        if let Some(separator) = rest.chars().next() {
+            out.push(separator);
+            rest = &rest[1..];
+        }
+    }
+    (out, None)
 }
 
 /// Credentials recognisable by shape: GitHub, Slack, AWS, common API keys and JWTs.
