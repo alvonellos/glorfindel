@@ -1450,8 +1450,10 @@ dependencies = [
  "clap",
  "glorfindel-core",
  "glorfindel-lookup",
+ "glorfindel-quarantine",
  "rpassword",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "ureq",
 ]

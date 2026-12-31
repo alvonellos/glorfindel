@@ -5,7 +5,7 @@ use clap::Parser;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args = glorfindel::Args::parse();
+    let args = glorfindel::Args::parse_from(glorfindel::by_name(std::env::args_os()));
     match glorfindel::run(args, &mut std::io::stdout().lock(), &mut std::io::stderr()) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {

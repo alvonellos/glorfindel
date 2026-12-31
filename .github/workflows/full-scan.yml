@@ -1,0 +1,47 @@
+# Scans a whole Windows machine and records how fast it went. It takes long, so
+# it runs weekly, by hand, or when this file changes.
+# Added 2026-12-31 (Claude; asked for by alvonellos).
+name: Full drive scan
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths: [.github/workflows/full-scan.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --locked --release -p glorfindel
+      - name: Scan every local disk
+        shell: powershell
+        run: |
+          $program = '.\target\release\glorfindel.exe'
+          $env:GLORFINDEL_DATA = Join-Path $env:RUNNER_TEMP 'glorfindel'
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          $first = & $program scan
+          $code = $LASTEXITCODE
+          $firstTime = $watch.Elapsed
+          if ($code -ne 0) { $first; throw "the scan ended with code $code" }
+          $watch.Restart()
+          $second = & $program scan
+          if ($LASTEXITCODE -ne 0) { $second; throw "the second scan ended with code $LASTEXITCODE" }
+          $secondTime = $watch.Elapsed
+          & $program verify
+          if ($LASTEXITCODE -ne 0) { throw 'the ledger is damaged' }
+          $size = (Get-ChildItem $env:GLORFINDEL_DATA -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+          $report = @('## Full drive scan', '', "First scan: $firstTime", '', '```') + $first +
+            @('```', '', "Second scan: $secondTime", '', '```') + $second +
+            @('```', '', ('Ledger and index: {0:N0} MB' -f $size))
+          $report
+          $report | Add-Content $env:GITHUB_STEP_SUMMARY

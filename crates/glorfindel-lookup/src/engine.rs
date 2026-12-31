@@ -83,6 +83,17 @@ impl Engine {
         self
     }
 
+    /// Tell a source's limiter how many requests were already used today.
+    pub fn absorb_usage(&self, source: SourceId, used: u32) {
+        for slot in &self.slots {
+            if slot.source.id() == source
+                && let Some(limiter) = &slot.limiter
+            {
+                limiter.absorb(used);
+            }
+        }
+    }
+
     /// The sources in the order they are asked.
     pub fn source_ids(&self) -> Vec<SourceId> {
         self.slots.iter().map(|s| s.source.id()).collect()

@@ -10,12 +10,22 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Tests only: `check` talks to a fake server on this computer, with a dummy key.
+fake-services = ["glorfindel-lookup/fake-services"]
+
+[[test]]
+name = "journey"
+required-features = ["fake-services"]
+
 [dependencies]
 clap.workspace = true
 glorfindel-core.workspace = true
-ureq.workspace = true
 glorfindel-lookup = { path = "../glorfindel-lookup" }
 rpassword = "7"
+ureq.workspace = true
+glorfindel-quarantine = { path = "../glorfindel-quarantine" }
+serde_json.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

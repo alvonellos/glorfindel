@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use glorfindel_lookup::secrets::ApiKey;
 use glorfindel_lookup::sources::{Circl, Http, MalwareBazaar, Source, SourceError, VirusTotal};
+use glorfindel_lookup::submit::{Consent, upload};
 use glorfindel_lookup::{Engine, FileKind, Hash, Limit, RateLimiter, Verdict};
 
 /// Serve the canned replies in order; report each request (head and body).
@@ -194,4 +195,30 @@ fn oversized_replies_are_refused() {
     let (http, _seen) = serve(vec![(200, "", huge)]);
     let result = Circl::new(http).query(&hash());
     assert!(matches!(result, Err(SourceError::Transport(_))));
+}
+
+#[test]
+fn an_upload_is_one_multipart_post_with_a_harmless_name() {
+    let (http, seen) = serve(vec![(200, "", r#"{"data":{"id":"an-1"}}"#)]);
+    let vt = VirusTotal::new(http, key(), 3);
+    let consent = Consent::from_typed("upload").unwrap();
+    let id = upload(&vt, "a\"\r\nX: 1.sh", b"#!/bin/sh\n", consent).unwrap();
+    assert_eq!(id, "an-1");
+    let request = seen.recv().unwrap();
+    assert!(request.starts_with("POST /files HTTP/1.1"));
+    assert!(request.contains("filename=\"a___X__1.sh\""), "{request}");
+    assert!(request.contains("#!/bin/sh\n"));
+}
+
+#[test]
+fn quota_is_read_from_the_user_endpoint() {
+    let body = r#"{"data":{"api_requests_daily":{"user":{"used":3,"allowed":500}}}}"#;
+    let (http, seen) = serve(vec![(200, "", body)]);
+    let quota = VirusTotal::new(http, key(), 3).quota();
+    assert_eq!(quota.map(|q| q.used), Ok(3));
+    assert!(
+        seen.recv()
+            .unwrap()
+            .starts_with("GET /users/test-key/overall_quotas ")
+    );
 }

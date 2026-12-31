@@ -8,8 +8,8 @@
 //! an error.
 
 mod anchor;
-
 mod check;
+mod remediate;
 
 use check::KeyedSource;
 use clap::{Parser, Subcommand};
@@ -23,12 +23,16 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+pub use remediate::by_name;
+
 /// Hash the files on this computer into a tamper-evident ledger.
 ///
-/// Glorfindel only reads your files. It never changes, uploads or deletes them.
+/// Scanning only reads your files. It never changes or deletes them.
 /// `check` sends hashes of programs and scripts to the sources you enable.
+/// `upload` is the only command that sends a file, and it asks first.
+/// `remediate` moves flagged files, but only the ones you confirm.
 #[derive(Debug, Parser)]
-#[command(name = "glorfindel", version)]
+#[command(name = "glorfindel", version, propagate_version = true)]
 pub struct Args {
     /// Folder for the ledger, index and settings.
     #[arg(long, global = true, env = "GLORFINDEL_DATA")]
@@ -98,6 +102,25 @@ pub enum Command {
         /// Which source the key is for.
         source: KeyedSource,
     },
+    /// List flagged files, and quarantine, restore or delete those you confirm.
+    Remediate {
+        /// What to do. Without it, show the list and change no files.
+        #[command(subcommand)]
+        action: Option<remediate::Action>,
+    },
+    /// Add a downloaded list of known-bad hashes, one per line.
+    ImportHashes {
+        /// The text or CSV list.
+        file: PathBuf,
+        /// Which list it is, shown with each match.
+        #[arg(long)]
+        name: String,
+    },
+    /// Upload one file to VirusTotal. Asks first. The file is shared with others.
+    Upload {
+        /// The file to send.
+        file: PathBuf,
+    },
     /// Check every record in the ledger.
     Verify,
     /// Get a public timestamp for every finished part of the ledger.
@@ -147,10 +170,16 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
     let done = match args.command {
         Command::Config { write } => show_config(&settings, write, out),
         Command::SetKey { source } => return check::set_key(source),
+        Command::ImportHashes { file, name } => check::import_hashes(&folder, &file, &name, out)?,
+        Command::Upload { file } => check::upload(opened(Store::open(&folder), log)?, &file, out)?,
         Command::Check { limit } => {
             let store = opened(Store::open(&folder), log)?;
-            let keys = glorfindel_lookup::secrets::OsStore;
-            check::check(store, &folder, limit, &keys, out)?
+            check::check(store, &folder, limit, &check::KEYS, out)?
+        }
+        Command::Remediate { action } => {
+            let mut store = opened(Store::open(&folder), log)?;
+            let protect = glorfindel_quarantine::Protection::system();
+            remediate::remediate(&mut store, &folder, action, protect, out)?
         }
         Command::Verify => {
             let store = opened(open_checked(&folder), log)?;

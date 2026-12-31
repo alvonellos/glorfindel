@@ -7,8 +7,17 @@ use super::{Source, SourceError};
 use crate::secrets::ApiKey;
 use crate::{Digests, Finding, Hash, SourceId, Verdict};
 
+/// Today's allowance as VirusTotal counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    /// Requests used today.
+    pub used: u32,
+    /// Requests allowed per day.
+    pub allowed: u32,
+}
+
 /// Hash lookups against VirusTotal.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VirusTotal {
     http: Http,
     key: ApiKey,
@@ -26,6 +35,78 @@ impl VirusTotal {
             key,
             malicious_threshold: malicious_threshold.max(1),
         }
+    }
+
+    /// Ask how much of the daily allowance is used. VirusTotal documents this
+    /// call as not consuming quota. The endpoint takes the key in the path, so
+    /// errors are stripped of the address before they are returned.
+    pub fn quota(&self) -> Result<Quota, SourceError> {
+        let key = self.key.expose();
+        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(SourceError::Unauthorized);
+        }
+        let path = format!("/users/{key}/overall_quotas");
+        let reply = self
+            .http
+            .get(&path, Some(("x-apikey", key)))
+            .map_err(|_| SourceError::Transport("quota request failed".into()))?;
+        let reply = check(reply)?;
+        Self::parse_quota(&reply.body)
+    }
+
+    fn parse_quota(body: &str) -> Result<Quota, SourceError> {
+        let root = json(body)?;
+        let daily = &root["data"]["api_requests_daily"]["user"];
+        let number = |name: &str| {
+            daily[name]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| SourceError::Protocol(format!("quota reply has no {name}")))
+        };
+        Ok(Quota {
+            used: number("used")?,
+            allowed: number("allowed")?,
+        })
+    }
+
+    /// Send a whole file. Only [`crate::submit`] may call this.
+    pub(crate) fn send_file(&self, name: &str, contents: &[u8]) -> Result<String, SourceError> {
+        // A fixed boundary that the contents do not contain.
+        let mut boundary = String::from("glorfindel-boundary");
+        while contents
+            .windows(boundary.len())
+            .any(|w| w == boundary.as_bytes())
+        {
+            boundary.push('x');
+        }
+        // The name goes into a header line, so keep only harmless characters.
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"{safe}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(contents);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let reply = check(self.http.post_bytes(
+            "/files",
+            ("x-apikey", self.key.expose()),
+            &format!("multipart/form-data; boundary={boundary}"),
+            &body,
+        )?)?;
+        json(&reply.body)?["data"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| SourceError::Protocol("upload reply has no analysis id".into()))
     }
 
     fn parse(&self, body: &str) -> Result<Finding, SourceError> {
@@ -174,6 +255,29 @@ mod tests {
         let digests = vt().parse(&text).unwrap().digests;
         assert!(digests.md5.is_some() && digests.sha1.is_none());
         assert_eq!(digests.ssdeep.as_deref(), Some("3:a:b"));
+    }
+
+    #[test]
+    fn reads_the_daily_quota_or_says_it_cannot() {
+        let text = r#"{"data":{"api_requests_daily":{"user":{"used":12,"allowed":500}}}}"#;
+        let quota = VirusTotal::parse_quota(text).unwrap();
+        assert_eq!((quota.used, quota.allowed), (12, 500));
+        for bad in [
+            "{}",
+            r#"{"data":{"api_requests_daily":{"user":{"used":1}}}}"#,
+        ] {
+            assert!(VirusTotal::parse_quota(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_could_change_the_path_is_never_put_in_it() {
+        let v = VirusTotal::new(
+            Http::new(VirusTotal::URL).unwrap(),
+            ApiKey::new("../x").unwrap(),
+            3,
+        );
+        assert_eq!(v.quota(), Err(SourceError::Unauthorized));
     }
 
     #[test]

@@ -36,7 +36,7 @@ impl<J: Journal> LedgerJournal<J> {
 impl<J: Journal> Journal for LedgerJournal<J> {
     fn record(&self, entry: &LogEntry) -> io::Result<()> {
         // NSRL is a local file, so it spends no allowance.
-        if entry.outcome == "sent" && entry.source != SourceId::Nsrl {
+        if entry.outcome == "sent" && !matches!(entry.source, SourceId::Nsrl | SourceId::HashList) {
             let event = Event::Request {
                 source: entry.source.name().to_owned(),
                 subject: entry.hash.clone(),
@@ -54,9 +54,11 @@ fn license(source: SourceId) -> &'static str {
     match source {
         SourceId::Nsrl => "public-domain",
         SourceId::Circl => "CC-BY-4.0",
-        SourceId::MalwareBazaar => "CC0-1.0",
+        SourceId::MalwareBazaar => "abuse.ch-fair-use",
         SourceId::VirusTotal => "VirusTotal-ToS",
         SourceId::ClamAv => "unconfirmed",
+        // The list's name is in the detail; its terms are the publisher's.
+        SourceId::HashList => "see-list-publisher",
     }
 }
 
@@ -99,7 +101,7 @@ pub fn opinion(finding: &Finding, sha256: &str, checked: Millis) -> Opinion {
 /// what to ask next, so they are not reconstructed.
 fn prior(opinion: &Opinion) -> Option<Finding> {
     use SourceId::*;
-    let source = [Nsrl, Circl, MalwareBazaar, VirusTotal, ClamAv]
+    let source = [Nsrl, Circl, MalwareBazaar, VirusTotal, ClamAv, HashList]
         .into_iter()
         .find(|s| s.name() == opinion.source)?;
     let (detections, engines) = (0, 0);
@@ -373,7 +375,7 @@ mod tests {
         let mut got = opinion(&finding, "ab", 0);
         assert_eq!(
             (got.detail.as_str(), got.license.as_str()),
-            ("Emotet", "CC0-1.0")
+            ("Emotet", "abuse.ch-fair-use")
         );
         got.source = "someone-else".into();
         assert!(prior(&got).is_none());

@@ -1,0 +1,54 @@
+# Follows a bad file from discovery to quarantine with the real program, on the
+# three systems it supports. Added 2026-12-31 (Claude; asked for by alvonellos).
+# The other gates are in ci.yml. No secrets are used, so forks can run it.
+name: End to end
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  journey:
+    name: Journey (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The machine is thrown away afterwards, so its antivirus is kept from
+      # deleting the harmless EICAR file before the program can read it.
+      - name: Turn off Defender's real-time scanning
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Continue
+      - name: Real program, fake services
+        run: cargo test --locked -p glorfindel --features fake-services -- --include-ignored
+      - name: Fake services are refused in a release build
+        shell: bash
+        run: |
+          if cargo check --locked --release -p glorfindel --features fake-services 2> refusal.txt; then
+            echo "A release build accepted fake services"; exit 1
+          fi
+          grep -q "must never be in a release build" refusal.txt
+      - name: Detection script for virtual machines
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          cargo build --locked -p glorfindel
+          .\scripts\vm-detection.ps1 -Glorfindel target\debug\glorfindel.exe -Offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content vm-detection-report.md | Add-Content $env:GITHUB_STEP_SUMMARY
