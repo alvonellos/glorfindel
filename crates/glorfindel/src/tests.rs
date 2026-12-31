@@ -347,3 +347,25 @@ fn check_never_calls_an_unlisted_file_clean() {
     let (_, out) = check_offline(|_| "0".repeat(64));
     assert!(out.contains("Unknown"), "{out}");
 }
+
+#[test]
+fn imported_hashes_flag_a_scanned_script() {
+    let s = setup();
+    let script = s.write("bad.sh", "#!/bin/sh\necho imported\n");
+    s.scan();
+    let (_, shown) = s.run(&["lookup", &script]);
+    let sha256 = shown
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("sha256"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let list = s.write("list.txt", format!("# export\n{sha256}\n"));
+    let (_, added) = s.run(&["import-hashes", &list, "--name", "bazaar"]);
+    assert_eq!(added, "1 hashes added, 0 lines rejected.\n");
+    fs::write(s.data_folder().join("lookup.toml"), SOURCES_OFF).unwrap();
+    let (_, out) = s.run(&["check"]);
+    assert!(out.contains("Malicious"), "{out}");
+    let (_, after) = s.run(&["lookup", &script]);
+    assert!(after.contains("hashlist: Malicious"), "{after}");
+}

@@ -1,9 +1,9 @@
 //! Hash-only malware reputation lookups for glorfindel.
 //!
 //! 2026-12-31 (Claude, for alvonellos): the rule this crate exists to enforce is that
-//! **file contents never leave the machine**. Remote sources accept a [`Hash`]
-//! and nothing else, so there is no code path that could upload a file. ClamAV
-//! is the one source that reads files, and it runs locally.
+//! **lookups never send file contents**. Remote sources accept a [`Hash`] and
+//! nothing else, and the [`Engine`] cannot upload. The single exception is
+//! [`submit`], which a person has to run by hand and confirm for one file.
 //!
 //! A "not found" answer is [`Verdict::Unknown`], never "clean".
 //!
@@ -28,6 +28,7 @@ mod ratelimit;
 pub mod secrets;
 pub mod setup;
 pub mod sources;
+pub mod submit;
 mod verdict;
 
 pub use engine::{Engine, EnginePolicy, Report};

@@ -18,6 +18,8 @@ pub enum SourceId {
     VirusTotal,
     /// Local ClamAV scanner.
     ClamAv,
+    /// Hash lists downloaded in bulk and imported on this computer.
+    HashList,
 }
 
 impl SourceId {
@@ -29,6 +31,7 @@ impl SourceId {
             SourceId::MalwareBazaar => "malwarebazaar",
             SourceId::VirusTotal => "virustotal",
             SourceId::ClamAv => "clamav",
+            SourceId::HashList => "hashlist",
         }
     }
 }
@@ -162,7 +165,7 @@ mod tests {
     #[test]
     fn source_names_match_serde() {
         use SourceId::*;
-        for s in [Nsrl, Circl, MalwareBazaar, VirusTotal, ClamAv] {
+        for s in [Nsrl, Circl, MalwareBazaar, VirusTotal, ClamAv, HashList] {
             assert_eq!(
                 serde_json::to_string(&s).unwrap(),
                 format!("\"{}\"", s.name())

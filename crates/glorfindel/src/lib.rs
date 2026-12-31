@@ -25,8 +25,9 @@ use std::sync::atomic::AtomicBool;
 
 /// Hash the files on this computer into a tamper-evident ledger.
 ///
-/// Glorfindel only reads your files. It never changes, uploads or deletes them.
+/// Glorfindel only reads your files. It never changes or deletes them.
 /// `check` sends hashes of programs and scripts to the sources you enable.
+/// `upload` is the only command that sends a file, and it asks first.
 #[derive(Debug, Parser)]
 #[command(name = "glorfindel", version)]
 pub struct Args {
@@ -98,6 +99,19 @@ pub enum Command {
         /// Which source the key is for.
         source: KeyedSource,
     },
+    /// Add a downloaded list of known-bad hashes, one per line.
+    ImportHashes {
+        /// The text or CSV list.
+        file: PathBuf,
+        /// Which list it is, shown with each match.
+        #[arg(long)]
+        name: String,
+    },
+    /// Upload one file to VirusTotal. Asks first. The file is shared with others.
+    Upload {
+        /// The file to send.
+        file: PathBuf,
+    },
     /// Check every record in the ledger.
     Verify,
     /// Get a public timestamp for every finished part of the ledger.
@@ -147,6 +161,8 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
     let done = match args.command {
         Command::Config { write } => show_config(&settings, write, out),
         Command::SetKey { source } => return check::set_key(source),
+        Command::ImportHashes { file, name } => check::import_hashes(&folder, &file, &name, out)?,
+        Command::Upload { file } => check::upload(opened(Store::open(&folder), log)?, &file, out)?,
         Command::Check { limit } => {
             let store = opened(Store::open(&folder), log)?;
             let keys = glorfindel_lookup::secrets::OsStore;

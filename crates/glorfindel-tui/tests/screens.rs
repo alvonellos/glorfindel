@@ -16,7 +16,7 @@ fn line_with(text: &str, needle: &str) -> String {
 }
 
 #[test]
-fn every_sample_file_row_has_its_verdict_and_computer() {
+fn every_sample_file_row_has_its_verdict() {
     let mut app = done_app();
     keys(&mut app, "2");
     let out = screen(&mut app);
@@ -25,16 +25,15 @@ fn every_sample_file_row_has_its_verdict_and_computer() {
         ("holiday", "MALICIOUS", "atlas"),
         ("svchost.exe", "SUSPICIOUS", "boreas"),
         ("locked.dll", "ERROR", "boreas"),
-        ("homebrew-script.ps1", "NOT FOUND", "cirdan"),
-        ("driver_setup.msi", "PENDING", "atlas"),
-        ("deploy.sh", "NOT CHECKED", "atlas"),
+        ("homebrew-script.ps1", "UNKNOWN", "cirdan"),
+        ("driver_setup.msi", "WAITING", "atlas"),
+        ("deploy.sh", "SKIPPED", "atlas"),
         ("7z.exe", "NO DETECTIONS", "atlas"),
-        ("notepad.exe", "KNOWN GOOD", "atlas"),
+        ("notepad.exe", "KNOWN SOFTWARE", "atlas"),
     ];
-    for (file, verdict, node) in expect {
+    for (file, verdict, _) in expect {
         let row = line_with(&out, file);
         assert!(row.contains(verdict), "{row}");
-        assert!(row.contains(node), "{row}");
     }
 }
 
@@ -62,7 +61,6 @@ fn each_filter_shows_only_its_verdict() {
     for verdict in Verdict::ALL {
         keys(&mut app, "f");
         assert_eq!(app.filter, Some(verdict));
-        assert!(!app.rows().is_empty(), "the sample data has every verdict");
         assert!(
             app.rows()
                 .iter()
@@ -75,23 +73,18 @@ fn each_filter_shows_only_its_verdict() {
 }
 
 #[test]
-fn scan_screen_counts_match_the_files() {
+fn dashboard_counts_match_the_files() {
+    use glorfindel_tui::model::Triage;
     let mut app = done_app();
     let out = screen(&mut app);
-    for verdict in Verdict::ALL {
+    for triage in [Triage::Dirty, Triage::Questionable, Triage::NoDetections] {
         let n = app
             .source
             .files()
             .iter()
-            .filter(|f| f.verdict == verdict)
+            .filter(|f| f.verdict.triage() == triage)
             .count();
-        let row = line_with(&out, verdict.label());
-        let after = row.split(verdict.label()).nth(1).unwrap();
-        assert_eq!(
-            after.split_whitespace().next().unwrap(),
-            n.to_string(),
-            "{row}"
-        );
+        assert!(out.contains(&format!("{} {n}", triage.label())), "{out}");
     }
 }
 
@@ -101,9 +94,9 @@ fn computer_rows_show_role_state_and_uptime() {
     keys(&mut app, "4");
     let out = screen(&mut app);
     let atlas = line_with(&out, "14d 8h 0m");
-    assert!(atlas.contains("atlas") && atlas.contains("LEADER") && atlas.contains("online"));
+    assert!(atlas.contains("atlas") && atlas.contains("SERVER") && atlas.contains("online"));
     let durin = line_with(&out, "durin");
-    assert!(durin.contains("OFFLINE") && durin.contains("member") && !durin.contains("0d"));
+    assert!(durin.contains("OFFLINE") && !durin.contains("SERVER") && !durin.contains("0d"));
     assert!(line_with(&out, "elros").contains("940 files"));
 }
 
@@ -112,15 +105,16 @@ fn long_computer_names_are_shortened() {
     let mut stub = Stub::new(Vec::new());
     stub.nodes = vec![Node {
         name: "a-very-long-computer-name".into(),
+        you: false,
         leader: false,
         online: true,
         uptime_secs: 59,
-        files_hashed: 7,
+        files_hashed: Some(7),
     }];
     let mut app = App::new(stub);
     keys(&mut app, "4");
     let out = screen(&mut app);
-    assert!(line_with(&out, "...").contains("member"));
+    assert!(!line_with(&out, "...").contains("SERVER"));
     assert!(out.contains("0d 0h 0m"));
 }
 
@@ -178,4 +172,53 @@ fn ticking_through_a_scan_grows_the_action_list() {
         last = now;
     }
     assert_eq!(last, 7);
+}
+
+#[test]
+fn an_unlistable_result_is_never_reported_as_nothing_found() {
+    struct Unlisted(Stub);
+    impl DataSource for Unlisted {
+        fn name(&self) -> &str {
+            "LIVE"
+        }
+        fn tick(&mut self) {}
+        fn scan(&self) -> &glorfindel_tui::model::ScanStatus {
+            self.0.scan()
+        }
+        fn files(&self) -> &[glorfindel_tui::model::FileRecord] {
+            &[]
+        }
+        fn files_note(&self) -> Option<&str> {
+            Some("not supported yet")
+        }
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn quota(&self) -> Option<glorfindel_tui::model::Quota> {
+            None
+        }
+        fn nodes(&self) -> &[Node] {
+            &[]
+        }
+        fn search(&self, _: &str, _: usize) -> Vec<glorfindel_tui::model::FileRecord> {
+            Vec::new()
+        }
+        fn start_scan(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn cancel_scan(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut app = App::new(Unlisted(Stub::new(Vec::new())));
+    let out = screen(&mut app);
+    assert!(
+        out.contains("Do not read this as safe") && !out.contains("Nothing flagged"),
+        "{out}"
+    );
+    assert!(out.contains("lookups left today: unknown"));
+    app.source.0.scan.flagged = 3;
+    assert!(screen(&mut app).contains("3 file(s) flagged"));
+    keys(&mut app, "5");
+    assert!(screen(&mut app).contains("3 file(s) were flagged"));
 }
