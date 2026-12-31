@@ -190,6 +190,7 @@ pub fn resolve_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EnginePolicy;
     use std::sync::atomic::AtomicBool;
 
     use glorfindel_core::config::Config;
@@ -323,7 +324,10 @@ mod tests {
     #[test]
     fn known_files_do_not_starve_the_virustotal_queue() {
         let (_files, _data, store) = scanned(8);
-        let known = Engine::new(Default::default())
+        let policy = EnginePolicy {
+            skip_virustotal_for_known: true,
+        };
+        let known = Engine::new(policy)
             .with_source(Fixed(SourceId::Circl, Verdict::Known), None)
             .with_source(Fixed(SourceId::VirusTotal, Verdict::Unknown), None);
         // One at a time: every file must be reached, though none needs VirusTotal.

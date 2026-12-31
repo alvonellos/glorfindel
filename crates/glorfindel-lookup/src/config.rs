@@ -48,6 +48,8 @@ pub struct Config {
     /// CIRCL hashlookup.
     pub circl: SourceConfig,
     /// Don't spend VirusTotal quota on hashes already listed as known software.
+    /// Off by default (audit, 2026-12-31): CIRCL and NSRL list hacking tools
+    /// too, so turning this on means VirusTotal is never asked about them.
     pub skip_virustotal_for_known: bool,
     /// Detections needed to call a file malicious rather than suspicious.
     pub malicious_threshold: u32,
@@ -69,7 +71,7 @@ impl Default for Config {
             // Neither publishes a hash-query number; these are polite guesses.
             malwarebazaar: source(30, 2_000),
             circl: source(60, 5_000),
-            skip_virustotal_for_known: true,
+            skip_virustotal_for_known: false,
             malicious_threshold: 3,
             nsrl_database: None,
         }
@@ -106,7 +108,7 @@ mod tests {
                 per_day: 500
             }
         );
-        assert!(c.skip_virustotal_for_known);
+        assert!(!c.skip_virustotal_for_known);
         assert_eq!(c.malicious_threshold, 3);
     }
 

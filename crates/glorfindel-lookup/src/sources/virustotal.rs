@@ -137,7 +137,9 @@ impl VirusTotal {
         } else if engines > 0 {
             Verdict::NoDetections { engines }
         } else {
-            Verdict::Unknown
+            // Seen but not analysed. An error records nothing, so it is asked
+            // again instead of being filed as never seen.
+            return Err(SourceError::Protocol("not analysed yet".into()));
         };
         let label = attributes["popular_threat_classification"]["suggested_threat_label"]
             .as_str()
@@ -220,11 +222,18 @@ mod tests {
                 },
             ),
             (0, 0, 60, Verdict::NoDetections { engines: 60 }),
-            (0, 0, 0, Verdict::Unknown),
         ];
         for (m, s, u, expected) in cases {
             assert_eq!(vt().parse(&body(m, s, u)).unwrap().verdict, expected);
         }
+    }
+
+    #[test]
+    fn no_engine_results_is_not_recorded_as_an_answer() {
+        assert!(matches!(
+            vt().parse(&body(0, 0, 0)),
+            Err(SourceError::Protocol(_))
+        ));
     }
 
     #[test]

@@ -9,18 +9,10 @@ use crate::{
 };
 
 /// Choices about which sources to skip.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EnginePolicy {
     /// Skip VirusTotal once a hash is listed as known software.
     pub skip_virustotal_for_known: bool,
-}
-
-impl Default for EnginePolicy {
-    fn default() -> Self {
-        EnginePolicy {
-            skip_virustotal_for_known: true,
-        }
-    }
 }
 
 /// The combined answer.
@@ -302,6 +294,17 @@ mod tests {
     }
 
     #[test]
+    fn by_default_a_known_file_is_still_sent_to_virustotal() {
+        let (a, _) = stub(SourceId::Circl, Ok(Verdict::Known));
+        let (b, calls) = stub(SourceId::VirusTotal, Ok(BAD));
+        let engine = Engine::new(Default::default())
+            .with_source(a, None)
+            .with_source(b, None);
+        assert_eq!(run(&engine).verdict, BAD);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn documents_never_leave_the_machine() {
         let (remote, sent) = stub(SourceId::VirusTotal, Ok(BAD));
         let (mut local, read) = stub(SourceId::Nsrl, Ok(Verdict::Unknown));
@@ -406,7 +409,10 @@ mod tests {
     fn prior_answers_are_not_asked_again() {
         let (a, calls) = stub(SourceId::Circl, Ok(Verdict::Known));
         let (b, vt_calls) = stub(SourceId::VirusTotal, Ok(Verdict::Unknown));
-        let engine = Engine::new(Default::default())
+        let policy = EnginePolicy {
+            skip_virustotal_for_known: true,
+        };
+        let engine = Engine::new(policy)
             .with_source(a, None)
             .with_source(b, None);
         let prior = vec![Finding::new(SourceId::Circl, Verdict::Known)];

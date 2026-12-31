@@ -38,7 +38,8 @@ pub struct FileMeta {
     pub created: Option<Millis>,
     /// When the file was last read. Often switched off or delayed.
     pub accessed: Option<Millis>,
-    /// Unix change time. Unlike `modified`, ordinary programs can't set it back.
+    /// When anything about the file last changed. Setting `modified` back does
+    /// not reset it. On Windows it takes an open file to read this.
     pub changed: Option<Millis>,
     /// Volume and inode on Unix, or volume serial and file index on Windows.
     pub file_id: Option<String>,
@@ -88,6 +89,7 @@ fn inode(meta: &Metadata) -> Option<String> {
 #[cfg(unix)]
 fn add_file_index(_: &File, _: &mut FileMeta) {}
 
+/// See `add_file_index`.
 #[cfg(windows)]
 fn changed(_: &Metadata) -> Option<Millis> {
     None
@@ -100,6 +102,7 @@ fn inode(_: &Metadata) -> Option<String> {
 
 #[cfg(windows)]
 fn add_file_index(file: &File, meta: &mut FileMeta) {
+    meta.changed = glorfindel_winfile::change_time(file).ok().flatten();
     if let Ok(info) = winapi_util::file::information(file) {
         meta.file_id = Some(format!(
             "{:x}:{:x}",
@@ -243,6 +246,21 @@ mod tests {
         ] {
             assert!(!base.same_contents_likely(&other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_change_shows_even_when_its_date_is_set_back() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "one").unwrap();
+        let before = FileMeta::from_file(file.as_file()).unwrap();
+        assert!(before.changed.is_some());
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(file.path(), "two").unwrap();
+        let old = UNIX_EPOCH + Duration::from_millis(before.modified.unwrap() as u64);
+        file.as_file().set_modified(old).unwrap();
+        let after = FileMeta::from_file(file.as_file()).unwrap();
+        assert_eq!(before.modified, after.modified);
+        assert!(!before.same_contents_likely(&after));
     }
 
     #[test]

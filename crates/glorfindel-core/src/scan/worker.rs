@@ -10,6 +10,7 @@ use crate::priority::{Tier, recency};
 use crate::queue::Item;
 use std::fs;
 use std::io::{self, ErrorKind, Seek};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 /// Settings the workers need, with all paths tidied.
@@ -53,8 +54,9 @@ pub struct Job {
 /// What came of it.
 #[derive(Debug)]
 pub enum Outcome {
-    /// A folder's contents, ready for the queue.
-    Folder(Vec<Item>),
+    /// A folder's contents, ready for the queue. `complete` is false if the
+    /// system failed to list some of them.
+    Folder { items: Vec<Item>, complete: bool },
     /// A folder that could not be opened.
     ClosedFolder,
     /// The file is as it was.
@@ -67,9 +69,29 @@ pub enum Outcome {
     Hashed(Box<Event>),
 }
 
+/// Do one job, and survive a fault in our own code while doing it.
+///
+/// NOTE(2026-12-31, Claude): files can be crafted to upset whatever reads them.
+/// A panic used to end the thread without an answer, and the scan then waited
+/// for that answer forever.
+pub fn work_safely(job: Job, rules: &Rules) -> Outcome {
+    let (folder, path) = (job.item.folder, job.item.path.clone());
+    let known = job.prior.as_ref().and_then(|p| p.problem.clone());
+    std::panic::catch_unwind(AssertUnwindSafe(|| work(job, rules))).unwrap_or_else(|_| {
+        if folder {
+            return Outcome::ClosedFolder;
+        }
+        let reason = SkipReason::Unreadable("the scanner failed on this file".into());
+        let news = known.as_ref() != Some(&reason);
+        Outcome::Unreadable(news.then(|| Box::new(Event::Skipped { path, reason })))
+    })
+}
+
 /// Do one job.
-pub fn work(job: Job, rules: &Rules) -> Outcome {
+fn work(job: Job, rules: &Rules) -> Outcome {
     let path = decode(&job.item.path);
+    #[cfg(test)]
+    assert!(!path.ends_with("upsets-the-scanner"), "as a test asked");
     if job.item.folder {
         open_folder(&path, job.item.hot, rules)
     } else {
@@ -83,15 +105,32 @@ fn open_folder(folder: &Path, hot: bool, rules: &Rules) -> Outcome {
     };
     let now = now();
     let mut items = Vec::new();
-    for entry in entries.flatten() {
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let path = entry.path();
         if rules.exclude.contains(&path) {
             continue;
         }
         // This does not follow links. A link's target is scanned where it
         // really is, and links that form a circle can't trap the scan.
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            // Queued as a file, so that reading it records the reason.
+            Err(_) => {
+                items.push(Item {
+                    path: encode(&path),
+                    folder: false,
+                    tier: Tier::of_file(hot, runs_by_name(&path)),
+                    score: 0,
+                    hot,
+                });
+                continue;
+            }
         };
         let hot = hot || rules.hot.contains(&path);
         let (tier, score) = if meta.is_dir() {
@@ -113,7 +152,7 @@ fn open_folder(folder: &Path, hot: bool, rules: &Rules) -> Outcome {
             hot,
         });
     }
-    Outcome::Folder(items)
+    Outcome::Folder { items, complete }
 }
 
 fn hash_file(path: &Path, job: Job, rules: &Rules) -> Outcome {
@@ -182,7 +221,12 @@ fn read(path: &Path, prior: &Prior, rules: &Rules) -> io::Result<Read> {
     }
     file.rewind()?;
     let contents = hash_reader(&file)?;
-    let after = FileMeta::from_file(&file)?;
+    let mut after = FileMeta::from_file(&file)?;
+    if cfg!(windows) {
+        // Being read can itself move the change time there. The earlier one is
+        // stored, so if this was a real change, the next scan reads it again.
+        after.changed = before.changed;
+    }
     if contents.size != before.size || !before.same_contents_likely(&after) {
         return Ok(Read::Skip(SkipReason::ChangedWhileReading));
     }

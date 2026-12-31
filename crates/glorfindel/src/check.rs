@@ -10,12 +10,13 @@ use glorfindel_core::ledger::Event;
 use glorfindel_core::paths::display;
 use glorfindel_core::secrets::Finder;
 use glorfindel_core::store::Store;
+use glorfindel_core::verdict::State;
 use glorfindel_lookup::config::Config;
 use glorfindel_lookup::core_bridge::{LedgerJournal, resolve_pending};
 use glorfindel_lookup::secrets::{ApiKey, OsStore, SecretStore};
 use glorfindel_lookup::sources::{HashList, Http, VirusTotal};
 use glorfindel_lookup::submit::{self, Consent};
-use glorfindel_lookup::{RequestLog, SourceId, setup};
+use glorfindel_lookup::{RequestLog, SourceId, Verdict, setup};
 
 /// The sources that need a key.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -43,8 +44,12 @@ pub fn set_key(source: KeyedSource) -> Result<u8, Error> {
     Ok(0)
 }
 
+/// Exit code when something was found to be malware or suspicious.
+pub const FOUND: u8 = 3;
+
 /// Look up to `limit` waiting programs and scripts, and record the answers.
-/// Exit code 1 means there is still something unanswered.
+/// Exit code 3 means something was detected; otherwise 1 means something is
+/// still unanswered.
 pub fn check(
     store: Store,
     folder: &Path,
@@ -85,13 +90,19 @@ pub fn check(
     let results = resolve_pending(&store, &setup.engine, limit)?;
 
     let mut unanswered = !setup.keyless.is_empty();
+    let mut detected = false;
     for (sha256, report) in &results {
         let store = store.lock().unwrap_or_else(|p| p.into_inner());
         let files = store.index.by_hash(sha256)?;
-        let path = files.first().map_or_else(String::new, |f| display(&f.path));
         let verdict = format!("{:?}", report.verdict);
         let note = if report.complete { "" } else { " (incomplete)" };
-        lines.push(format!("{sha256}  {verdict}{note}  {path}"));
+        lines.push(format!("{sha256}  {verdict}{note}"));
+        // Every copy, since each one has to be dealt with.
+        lines.extend(files.iter().map(|f| format!("  at {}", display(&f.path))));
+        detected |= matches!(
+            report.verdict,
+            Verdict::Suspicious { .. } | Verdict::Malicious { .. }
+        );
         for (source, error) in &report.errors {
             lines.push(format!("  {}: {error}", source.name()));
         }
@@ -104,7 +115,39 @@ pub fn check(
             "{name}: no API key, run: glorfindel set-key {name}"
         ));
     }
-    Ok(writeln!(out, "{}", lines.join("\n")).map(|()| u8::from(unanswered)))
+    let code = if detected {
+        FOUND
+    } else {
+        u8::from(unanswered)
+    };
+    Ok(writeln!(out, "{}", lines.join("\n")).map(|()| code))
+}
+
+/// List every recorded file that any source called malware or suspicious.
+pub fn detections(store: &Store, out: &mut dyn Write) -> Result<io::Result<u8>, Error> {
+    let mut lines = Vec::new();
+    store.index.each_path(|path| {
+        let Some(file) = store.index.file(&path)? else {
+            return Ok(());
+        };
+        let Some(content) = file.content else {
+            return Ok(());
+        };
+        for opinion in store.index.opinions(&content.digests.sha256)? {
+            if matches!(opinion.state, State::Suspicious | State::Malicious) {
+                let (state, source) = (opinion.state, opinion.source);
+                lines.push(format!("{state:?}  {source}  {}", display(&path)));
+            }
+        }
+        Ok(())
+    })?;
+    let code = if lines.is_empty() {
+        lines.push("No detections recorded. That does not mean the files are clean.".into());
+        0
+    } else {
+        FOUND
+    };
+    Ok(writeln!(out, "{}", lines.join("\n")).map(|()| code))
 }
 
 /// Add a downloaded hash list to the local database.

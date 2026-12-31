@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Browser, startup, firewall and power checks for glorfindel"
+publish.workspace = true
 
 [dependencies]
 serde.workspace = true

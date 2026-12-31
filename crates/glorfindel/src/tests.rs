@@ -364,8 +364,20 @@ fn imported_hashes_flag_a_scanned_script() {
     let (_, added) = s.run(&["import-hashes", &list, "--name", "bazaar"]);
     assert_eq!(added, "1 hashes added, 0 lines rejected.\n");
     fs::write(s.data_folder().join("lookup.toml"), SOURCES_OFF).unwrap();
-    let (_, out) = s.run(&["check"]);
+    assert_eq!(s.run(&["detections"]).0, 0);
+    // A second copy must be listed too.
+    s.write("copy.sh", "#!/bin/sh\necho imported\n");
+    s.scan();
+    let (code, out) = s.run(&["check"]);
+    assert_eq!(code, 3, "{out}");
     assert!(out.contains("Malicious"), "{out}");
+    assert!(out.contains("bad.sh") && out.contains("copy.sh"), "{out}");
+    let (code, listed) = s.run(&["detections"]);
+    assert_eq!(code, 3);
+    assert!(
+        listed.contains("hashlist") && listed.contains("copy.sh"),
+        "{listed}"
+    );
     let (_, after) = s.run(&["lookup", &script]);
     assert!(after.contains("hashlist: Malicious"), "{after}");
 }

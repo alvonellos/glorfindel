@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
@@ -29,6 +30,7 @@ toml.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+glorfindel-winfile.workspace = true
 winapi-util.workspace = true
 winreg.workspace = true
 

@@ -337,7 +337,7 @@ fn hash_directly(path: &Path, prior: Option<Prior>) -> Outcome {
         score: 0,
         hot: false,
     };
-    worker::work(Job { item, prior }, &rules)
+    worker::work_safely(Job { item, prior }, &rules)
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn closed_folders_are_counted_and_their_files_kept() {
         score: 0,
         hot: false,
     };
-    let outcome = worker::work(Job { item, prior: None }, &rules);
+    let outcome = worker::work_safely(Job { item, prior: None }, &rules);
     assert!(matches!(outcome, Outcome::ClosedFolder));
     let (mut unsaved, mut progress) = (Unsaved::default(), Progress::default());
     unsaved.add("x".into(), outcome, &mut progress);
@@ -405,4 +405,28 @@ fn gone_means_the_disk_says_so() {
     assert!(worker::is_gone(&dir.path().join("nothing")));
     assert!(worker::is_gone(&file.join("below a file")));
     assert!(worker::is_gone(dir.path()), "now a folder");
+}
+
+#[test]
+fn a_fault_in_the_scanner_neither_hangs_nor_hides() {
+    let s = setup();
+    let bad = s.write("upsets-the-scanner", "x");
+    s.write("folder/upsets-the-scanner/inside.txt", "x");
+    s.write("fine.txt", "x");
+    let first = s.scan();
+    assert!(first.finished);
+    assert_eq!(
+        (first.hashed, first.unreadable, first.closed_folders),
+        (1, 1, 1)
+    );
+    let record = s.store().index.file(&encode(&bad)).unwrap().unwrap();
+    assert!(matches!(record.problem, Some(SkipReason::Unreadable(_))));
+    // Reported once, not in every scan.
+    let before = s.store().head().count;
+    s.scan();
+    assert_eq!(
+        s.store().head().count,
+        before + 2,
+        "only the start and the end"
+    );
 }

@@ -5,7 +5,7 @@
 //! engine.
 //!
 //! Exit codes: 0 for success, 1 for "nothing found" or "not finished yet", 2 for
-//! an error.
+//! an error, 3 when `check` or `detections` has a detection to report.
 
 mod anchor;
 
@@ -99,6 +99,8 @@ pub enum Command {
         /// Which source the key is for.
         source: KeyedSource,
     },
+    /// List recorded files that a source called malware or suspicious.
+    Detections,
     /// Add a downloaded list of known-bad hashes, one per line.
     ImportHashes {
         /// The text or CSV list.
@@ -161,6 +163,10 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
     let done = match args.command {
         Command::Config { write } => show_config(&settings, write, out),
         Command::SetKey { source } => return check::set_key(source),
+        Command::Detections => {
+            let store = opened(Store::open(&folder), log)?;
+            check::detections(&store, out)?
+        }
         Command::ImportHashes { file, name } => check::import_hashes(&folder, &file, &name, out)?,
         Command::Upload { file } => check::upload(opened(Store::open(&folder), log)?, &file, out)?,
         Command::Check { limit } => {
