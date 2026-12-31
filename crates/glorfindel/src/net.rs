@@ -488,6 +488,10 @@ fn sources(folder: PathBuf) -> Judge {
     })
 }
 
+fn unix_ms() -> u64 {
+    u64::try_from(glorfindel_core::meta::now()).unwrap_or(0)
+}
+
 /// Zero where the system won't say, which only affects who asks to lead first.
 fn uptime() -> u64 {
     sysinfo::System::uptime().unwrap_or(0)
@@ -500,14 +504,20 @@ struct Options {
     quick: bool,
 }
 
-/// Programs and scripts on this computer that nothing is known about yet.
-fn waiting(folder: &Path) -> Vec<Record> {
+/// Up to this many files are shared or asked about in one go.
+const BATCH: usize = 200;
+
+/// Programs and scripts on this computer that nothing is known about yet, without
+/// those already `asked` about.
+fn waiting(folder: &Path, asked: &BTreeSet<[u8; 32]>) -> Vec<Record> {
     let Ok(index) = Index::open(&folder.join("index.sqlite")) else {
         return Vec::new();
     };
     // The second list, files that seem to hold secrets, is never shared.
     let (files, _secret) = index
-        .lookup_candidates("virustotal", 200)
+        // A file stays in this list until VirusTotal itself has answered, which
+        // without a key is never. Reach past those, or the rest never gets a turn.
+        .lookup_candidates("virustotal", asked.len() + BATCH)
         .unwrap_or_default();
     files
         .into_iter()
@@ -523,6 +533,8 @@ fn waiting(folder: &Path) -> Vec<Record> {
                 verdict: Verdict::Unknown,
             })
         })
+        .filter(|record| !asked.contains(&record.sha256))
+        .take(BATCH)
         .collect()
 }
 
@@ -560,7 +572,9 @@ fn take_part(
         config,
         FileStore::new(home.0.join("state")),
         cache,
-        Now::new(0, 0),
+        // The real time: starting from zero would look like a clock that jumped by
+        // decades, and push every remembered request that far into the future.
+        Now::new(0, unix_ms()),
     )
     .map_err(failed)?;
     let sealer = SignedCipher::new(identity, invite.cluster_key(), roster, node.boot());
@@ -593,6 +607,10 @@ fn take_part(
     let mut judging: Option<(Record, thread::JoinHandle<Result<Verdict, String>>)> = None;
     let mut refresh_at = Instant::now() + Duration::from_millis(config.follower_timeout_ms);
     let mut caught = 0;
+    // After a failure, such as a ledger that a scan has locked, wait before the
+    // next try, twice as long each time.
+    let mut judge_after = Instant::now();
+    let mut pause = refresh_every;
     while options
         .seconds
         .is_none_or(|s| started.elapsed() < Duration::from_secs(s))
@@ -602,7 +620,7 @@ fn take_part(
 
         if Instant::now() >= refresh_at {
             refresh_at = Instant::now() + refresh_every;
-            for record in waiting(folder) {
+            for record in waiting(folder, &asked) {
                 if asked.insert(record.sha256) {
                     let actions = runner.node.lookup(now, record.key);
                     unresolved.push(record);
@@ -686,7 +704,11 @@ fn take_part(
         if judging.as_ref().is_some_and(|(_, t)| t.is_finished())
             && let Some((mut record, thread)) = judging.take()
         {
-            match thread.join() {
+            let result = thread.join();
+            if matches!(result, Ok(Ok(_))) {
+                pause = refresh_every;
+            }
+            match result {
                 Ok(Ok(found)) if found >= Verdict::Suspicious => {
                     record.verdict = found;
                     let actions = runner.node.announce(runner.now(), record);
@@ -694,12 +716,22 @@ fn take_part(
                     caught += 1;
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(why)) => writeln!(log, "Lookup failed: {why}").map_err(output)?,
+                Ok(Err(why)) => {
+                    writeln!(log, "Lookup failed, trying again later: {why}").map_err(output)?;
+                    to_judge.push_back(record);
+                    judge_after = Instant::now() + pause;
+                    pause = (pause * 2).min(refresh_every * 30);
+                }
                 Err(_) => writeln!(log, "Lookup stopped unexpectedly.").map_err(output)?,
             }
         }
 
-        if judge.is_some() && slot.is_none() && judging.is_none() && !to_judge.is_empty() {
+        if judge.is_some()
+            && slot.is_none()
+            && judging.is_none()
+            && !to_judge.is_empty()
+            && Instant::now() >= judge_after
+        {
             // Refused while following or out of quota; tried again next round.
             if let Ok((id, actions)) = runner.node.reserve(runner.now()) {
                 slot = Some(id);

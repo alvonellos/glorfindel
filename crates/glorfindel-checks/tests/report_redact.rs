@@ -186,3 +186,24 @@ fn second_review_leaks_stay_fixed() {
         gone(input, secret);
     }
 }
+
+/// 2026-12-31, Claude: from the code review of pull request 3. A quoted secret
+/// may contain the characters that otherwise separate settings.
+#[test]
+fn separators_inside_a_quoted_secret_do_not_end_it() {
+    for (input, shown) in [
+        (r#"app --password="one;two three" go"#, " go"),
+        (r#"app "--password=one;two three" go"#, " go"),
+        // The rest of the word that closes the quote is hidden as well.
+        (r#"app Server=x;Password="one two";Timeout=1 go"#, " go"),
+        (r#"app Server=x;Password="one;two";Timeout=1"#, ";Timeout=1"),
+        (r#"app "Data Source=x;Password=one two" go"#, " go"),
+        (r#"app Server=x;Password='one&two three' go"#, " go"),
+    ] {
+        gone(input, "one");
+        gone(input, "two");
+        gone(input, "three");
+        let text = redact(input);
+        assert!(text.ends_with(shown), "{input} became {text}");
+    }
+}

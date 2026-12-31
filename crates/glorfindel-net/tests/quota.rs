@@ -27,6 +27,23 @@ fn wire(n: u8, age_ms: u64) -> WireEntry {
     }
 }
 
+/// 2026-12-31, Claude: a call may start up to two seconds after it was reserved,
+/// so the gap between reservations has to be that much wider.
+#[test]
+fn a_late_start_still_keeps_the_calls_apart() {
+    let l = limits(100, 100, 5_000);
+    let mut log = QuotaLog::default();
+    log.reserve([1; 16], ME, 1_000, &l).unwrap();
+    assert_eq!(
+        log.wait_ms(1_000, &l),
+        5_000 + glorfindel_net::quota::GRANT_TTL_MS
+    );
+    assert_eq!(
+        log.wait_ms(1_000 + 5_000 + glorfindel_net::quota::GRANT_TTL_MS, &l),
+        0
+    );
+}
+
 #[test]
 fn free_tier_allows_four_spaced_calls_a_minute() {
     let l = QuotaLimits::default();
@@ -40,7 +57,7 @@ fn free_tier_allows_four_spaced_calls_a_minute() {
             granted.push(t);
         }
     }
-    assert_eq!(granted, [0, 15_500, 31_000, 46_500]);
+    assert_eq!(granted, [0, 17_500, 35_000, 52_500]);
 }
 
 #[test]

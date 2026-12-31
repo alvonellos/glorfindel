@@ -277,7 +277,9 @@ fn detected_under(store: &Store, roots: &[String]) -> glorfindel_core::Result<Ve
         .iter()
         .map(|r| tidy(Path::new(r)).unwrap_or_else(|_| PathBuf::from(r)))
         .collect();
-    let mut found = store.index.detections(quarantine::MAX_FLAGGED)?;
+    // No limit here: it would apply before the folder is considered, and drop
+    // files in this scan in favour of others elsewhere.
+    let mut found = store.index.detections(i64::MAX as usize)?;
     found.retain(|f| {
         let path = decode(&f.path);
         roots.iter().any(|root| path.starts_with(root))

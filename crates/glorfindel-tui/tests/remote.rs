@@ -235,3 +235,55 @@ fn a_connected_idle_scanner_welcomes_the_person() {
         "{out}"
     );
 }
+
+// The two tests below: 2026-12-31, Claude, from the code review of pull request 6.
+
+#[test]
+fn a_scan_can_be_paused_continued_and_cancelled_while_paused() {
+    let s = server();
+    let mut app = connected(&s);
+    assert!(app.source.toggle_pause().is_err(), "nothing to pause yet");
+    open_prompt(&mut app);
+    keys(&mut app, "/tmp");
+    press(&mut app, KeyCode::Enter);
+    let phase = |wanted: ScanPhase| move |a: &App<ApiSource>| a.source.scan().phase == wanted;
+    until(&mut app, "running", phase(ScanPhase::Running));
+    assert_eq!(app.source.toggle_pause(), Ok(true));
+    until(&mut app, "paused", phase(ScanPhase::Paused));
+    assert_eq!(app.source.toggle_pause(), Ok(false));
+    until(&mut app, "running again", phase(ScanPhase::Running));
+    assert_eq!(app.source.toggle_pause(), Ok(true));
+    until(&mut app, "paused again", phase(ScanPhase::Paused));
+    app.source.cancel_scan().unwrap();
+    until(&mut app, "cancelled", phase(ScanPhase::Cancelled));
+}
+
+#[test]
+fn what_the_server_recorded_about_a_file_is_shown() {
+    let s = server();
+    let mut app = connected(&s);
+    open_prompt(&mut app);
+    keys(&mut app, "/x");
+    press(&mut app, KeyCode::Enter);
+    until(&mut app, "running", |a| {
+        a.source.scan().phase == ScanPhase::Running
+    });
+    let id = s._runtime.block_on(s.backend.list_scans()).unwrap()[0].id;
+    // A real file, so that its dates on this computer could be read too.
+    let here = std::env::current_exe().unwrap();
+    let record = FileRecord {
+        modified: Some(1_000),
+        seen: 3,
+        nodes_seen: Some(2),
+        last_seen: Some(2_000),
+        virus_names: vec!["Test.Harmless".into()],
+        ..found(&here.to_string_lossy(), Api::KnownBad)
+    };
+    s.backend.add_file(id, record).unwrap();
+    until(&mut app, "listed", |a| !a.source.files().is_empty());
+    let history = &app.source.files()[0].history;
+    assert_eq!(history.modified, Some(1_000), "as judged, not as it is now");
+    assert_eq!((history.seen, history.nodes_seen), (Some(3), Some(2)));
+    assert_eq!(history.last_seen, Some(2_000));
+    assert_eq!(history.names, ["Test.Harmless"]);
+}

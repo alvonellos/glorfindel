@@ -12,3 +12,4 @@
   is retried; `check` exits 3 on a detection and prints every copy; new `glorfindel detections`.
 - Forge review fixes: lists imported later catch files already checked; CSV import works and
   non-SHA-256 lines are rejected; the upload prompt escapes the file name.
+- Local lists are compared before anything is asked, so a new hit uses no request.
