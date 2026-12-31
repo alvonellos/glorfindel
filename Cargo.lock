@@ -1424,6 +1424,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "glorfindel"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "glorfindel-checks",
+ "glorfindel-core",
+ "glorfindel-lookup",
+ "glorfindel-net",
+ "postcard",
+ "rpassword",
+ "rusqlite",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "glorfindel-api"
 version = "0.1.0"
 dependencies = [
