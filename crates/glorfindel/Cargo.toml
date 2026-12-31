@@ -14,6 +14,11 @@ workspace = true
 clap.workspace = true
 glorfindel-core.workspace = true
 ureq.workspace = true
+glorfindel-checks = { path = "../glorfindel-checks" }
+glorfindel-lookup = { path = "../glorfindel-lookup" }
+serde_json.workspace = true
+rpassword = "7"
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

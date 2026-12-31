@@ -99,7 +99,10 @@ fn resolve(program: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, run_limited};
+    use super::resolve;
+    #[cfg(unix)]
+    use super::run_limited;
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[cfg(unix)]

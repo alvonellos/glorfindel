@@ -7,3 +7,11 @@
 - Firewall profiles, listening and outgoing sockets, Windows firewall log totals.
 - Power plan check, with switch and restore.
 - Secret scrubbing of everything recorded.
+
+## 0.1.1, 2026-12-31 (Claude, for alvonellos)
+
+- Fixed secrets surviving redaction (prefixed flags, Bearer headers, environment names, positional and quoted passwords).
+- System commands now give up after 120 seconds.
+- Added remote access tool detection, DNS checks, Safari extensions, Firefox default search and `user.js`.
+- Added Browser Guard install by policy with undo, and `scan --boost`.
+- Wired in as `glorfindel audit` and `glorfindel browser-guard`.
