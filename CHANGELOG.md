@@ -30,6 +30,8 @@ The first version, 0.1.0.
   scanned, with a Merkle root over its files and subfolders. `glorfindel markers check`
   and `markers remove` compare them with the ledger and take them out. Off unless asked
   for, and never a reason to skip a file.
+- `glorfindel remediate rule --tick-from 50` ticks suspicious files by their score, which
+  is a plain sum shown next to each file. Off by default, and ticking moves nothing.
 - End-to-end tests with fake services on Windows, Linux and Mac, a weekly full drive
   scan, and a detection test for virtual machines (`docs/testing/vm-detection.md`).
 - Pairing of several computers, with one elected server.

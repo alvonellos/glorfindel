@@ -10,6 +10,8 @@ Read this first when taking over. Update it in the pull request that changes the
   built and work together. All tests pass on GitHub's Windows, Linux and Mac machines.
 - `glorfindel remediate`, the name-based mode and the end-to-end tests are combined too.
 - Folder markers: `scan --markers`, `markers check` and `markers remove`.
+- A rule that ticks suspicious files by score: `remediate rule`, off by default. It can't
+  be changed in the terminal interface or the API yet.
 - An audit found two lists of faults in the core and others in most crates. The ones
   reported so far are fixed, each with a test.
 
@@ -31,7 +33,7 @@ and folder markers, which go to `main` in a pull request of their own afterwards
    `docs/testing/vm-detection.md`.
 3. Run the live VirusTotal test from `main`.
 4. Release 0.1.0.
-5. Then: the removal rule, a separate activity log, and 0.2 with several
+5. Then: a separate activity log, and 0.2 with several
    computers.
 
 ## Not proven yet

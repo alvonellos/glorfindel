@@ -43,6 +43,7 @@ pub mod paths;
 pub mod priority;
 pub mod queue;
 pub mod scan;
+pub mod score;
 pub mod secrets;
 pub mod store;
 pub mod timestamp;

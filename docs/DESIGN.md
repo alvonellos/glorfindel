@@ -86,6 +86,14 @@ operating system, and can restore every file.
 A rule such as "above this score, quarantine" can tick files by itself. It ships turned
 off, and ticking is not confirming.
 
+*(Claude)* The score is a sum anyone can check: 60 for each source that calls the file
+malware, 25 for each with doubts, 20 for a program with a harmless-looking name, 10 if it
+runs or starts by itself, and 10 if it changed in the 30 days before it was recorded. It
+stops at 100. Nothing lowers it, so no source can whitelist what another one found, and
+without any detection it is 0. The rule is in the remediation database, for the command
+line and the server alike, and every change of it is noted in the ledger. A file that a
+person unticked is not ticked again by the rule.
+
 ## Folder markers
 
 *(alvonellos)* A hidden file, `.glorfindel`, in each folder shows on the drive itself

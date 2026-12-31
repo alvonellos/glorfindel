@@ -110,10 +110,10 @@ pub(crate) fn findings(
 ) -> glorfindel_core::Result<Vec<Finding>> {
     let mut found = Vec::new();
     for record in records {
-        let Some(content) = record.content else {
+        let Some(content) = &record.content else {
             continue;
         };
-        let sha256 = content.digests.sha256;
+        let sha256 = content.digests.sha256.clone();
         let opinions = index.opinions(&sha256)?;
         let Some(worst) = opinions.iter().max_by_key(|o| o.state) else {
             continue;
@@ -123,13 +123,17 @@ pub(crate) fn findings(
             State::Suspicious => Flag::Suspicious,
             _ => continue,
         };
-        found.push(Finding::new(
+        // Both ways into the quarantine list must score alike, or the rule would
+        // tick a file in one and not in the other.
+        let score = glorfindel_core::score::score(&record, &opinions);
+        let finding = Finding::new(
             decode(&record.path),
             sha256,
             flag,
             worst.source.clone(),
             worst.detail.clone(),
-        ));
+        );
+        found.push(finding.with_score(score));
     }
     Ok(found)
 }
