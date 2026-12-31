@@ -416,3 +416,26 @@ fn an_unusable_list_fails_loudly() {
         (1, "0 hashes added, 1 lines rejected.\n")
     );
 }
+
+#[test]
+fn verify_mentions_a_record_cut_short_and_the_next_scan_repairs_it() {
+    let s = setup();
+    s.write("a", "abc");
+    s.scan();
+    let ledger = s.data_folder().join("ledger");
+    let part = fs::read_dir(&ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "gfl"))
+        .unwrap();
+    // What a power cut leaves: a length, then a record that stops part way.
+    let mut bytes = fs::read(&part).unwrap();
+    bytes.extend(100u32.to_le_bytes());
+    bytes.extend(b"{\"seq\":");
+    fs::write(&part, bytes).unwrap();
+    let (code, text) = s.run(&["verify"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("The last run was cut short"), "{text}");
+    s.scan();
+    assert!(!s.run(&["verify"]).1.contains("cut short"));
+}
