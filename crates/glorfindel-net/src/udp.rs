@@ -10,15 +10,55 @@ use crate::{
     lookup::HashCache,
     message::Envelope,
     node::{Action, Event, Node, Now},
+    pairing::{Invite, JoinRequest, Welcome},
+    roster::Roster,
     seal::{MAX_PACKET, Sealer},
     store::StateStore,
 };
 use std::{
     collections::BTreeMap,
     io,
-    net::{SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// The usual cluster port.
+pub const DEFAULT_PORT: u16 = 47_474;
+/// The usual multicast group, in the range reserved for one organisation.
+pub const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 71, 70);
+
+/// How computers find each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Discovery {
+    /// Everyone on the subnet. Works almost everywhere.
+    Broadcast,
+    /// Only computers that joined [`MULTICAST_GROUP`]; quieter.
+    Multicast,
+    /// Both, for networks where one of them is filtered.
+    Both,
+}
+
+impl Discovery {
+    /// Where announcements go.
+    pub fn targets(self, port: u16) -> Vec<SocketAddr> {
+        let at = |ip| SocketAddr::V4(SocketAddrV4::new(ip, port));
+        match self {
+            Discovery::Broadcast => vec![at(Ipv4Addr::BROADCAST)],
+            Discovery::Multicast => vec![at(MULTICAST_GROUP)],
+            Discovery::Both => vec![at(Ipv4Addr::BROADCAST), at(MULTICAST_GROUP)],
+        }
+    }
+
+    /// Opens the cluster socket on every interface.
+    pub fn open(self, port: u16) -> io::Result<UdpSocket> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        socket.set_broadcast(true)?;
+        if self != Discovery::Broadcast {
+            socket.join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)?;
+        }
+        Ok(socket)
+    }
+}
 
 /// Most packets handled after the wait in one [`Runner::step`].
 const MAX_DRAIN: usize = 256;
@@ -34,6 +74,10 @@ pub struct Runner<S: StateStore, C: HashCache, K: Sealer> {
     known: BTreeMap<NodeId, SocketAddr>,
     started: Instant,
     buffer: Vec<u8>,
+    /// Set while this computer accepts newcomers.
+    invite: Option<Invite>,
+    /// Where each join request came from.
+    joiners: BTreeMap<NodeId, SocketAddr>,
 }
 
 impl<S: StateStore, C: HashCache, K: Sealer> Runner<S, C, K> {
@@ -54,7 +98,39 @@ impl<S: StateStore, C: HashCache, K: Sealer> Runner<S, C, K> {
             known: BTreeMap::new(),
             started,
             buffer: vec![0; MAX_PACKET],
+            invite: None,
+            joiners: BTreeMap::new(),
         })
+    }
+
+    /// Starts (or with `None` stops) listening for join requests.
+    pub fn accept_joins(&mut self, invite: Option<Invite>) {
+        self.invite = invite;
+        self.joiners.clear();
+    }
+
+    /// Sends the new member list to a computer that asked to join. The caller
+    /// builds `roster`, including the newcomer, and restarts with it.
+    pub fn welcome(&mut self, joiner: NodeId, roster: &Roster) -> io::Result<bool> {
+        let (Some(invite), Some(addr)) = (&self.invite, self.joiners.get(&joiner)) else {
+            return Ok(false);
+        };
+        let datagram = Welcome::new(roster, invite).to_datagram();
+        self.socket.send_to(&datagram, addr).map(|_| true)
+    }
+
+    fn on_join(&mut self, n: usize, addr: SocketAddr, events: &mut Vec<Event>) {
+        let Some(invite) = &self.invite else { return };
+        let Some(request) = JoinRequest::from_datagram(&self.buffer[..n]) else {
+            return;
+        };
+        let Ok(member) = request.admit(invite) else {
+            return;
+        };
+        // A handful of computers at most; bounded against a talkative one.
+        if self.joiners.len() < 16 && self.joiners.insert(member.id, addr).is_none() {
+            events.push(Event::JoinRequested(member));
+        }
     }
 
     /// The address this runner listens on.
@@ -109,7 +185,9 @@ impl<S: StateStore, C: HashCache, K: Sealer> Runner<S, C, K> {
         match self.socket.recv_from(&mut self.buffer) {
             Ok((n, addr)) => {
                 // Junk and forgeries are dropped silently by design.
-                if let Ok((from, envelope)) = self.sealer.open(&self.buffer[..n]) {
+                if self.buffer[..n].starts_with(crate::pairing::JOIN_MAGIC) {
+                    self.on_join(n, addr, events);
+                } else if let Ok((from, envelope)) = self.sealer.open(&self.buffer[..n]) {
                     self.known.insert(from, addr);
                     let actions = self.node.receive(self.now(), from, envelope.message);
                     self.perform(actions, events);
@@ -157,4 +235,42 @@ impl<S: StateStore, C: HashCache, K: Sealer> Runner<S, C, K> {
             }
         }
     }
+}
+
+/// Asks the cluster to admit this computer and waits for the member list.
+/// `socket` should be unused; `targets` is usually [`Discovery::targets`].
+pub fn join(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    request: &JoinRequest,
+    invite: &Invite,
+    wait: Duration,
+) -> io::Result<Option<Roster>> {
+    socket.set_broadcast(true)?;
+    let deadline = Instant::now() + wait;
+    let datagram = request.to_datagram();
+    let mut buffer = vec![0; MAX_PACKET];
+    while Instant::now() < deadline {
+        for target in targets {
+            // One unreachable route must not stop the others.
+            let _ = socket.send_to(&datagram, target);
+        }
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        match socket.recv_from(&mut buffer) {
+            Ok((n, _)) => {
+                if let Ok(roster) = Welcome::open(&buffer[..n], invite) {
+                    return Ok(Some(roster));
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }

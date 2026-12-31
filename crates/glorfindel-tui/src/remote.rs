@@ -38,7 +38,6 @@ pub fn verdict(v: api::Verdict, asked: bool) -> Verdict {
         api::Verdict::SeenBefore => Verdict::SeenBefore,
         api::Verdict::KnownSoftware => Verdict::KnownSoftware,
         api::Verdict::NoDetections => Verdict::NoDetections,
-        api::Verdict::KnownGood => Verdict::KnownGood,
         api::Verdict::Unknown if asked => Verdict::NotFound,
         api::Verdict::Unknown => Verdict::NotChecked,
         _ => Verdict::Error,
@@ -88,7 +87,9 @@ fn scan(s: Option<&api::ScanInfo>) -> ScanStatus {
         return Snapshot::default().scan;
     };
     let phase = match s.state {
-        api::ScanState::Queued | api::ScanState::Running => ScanPhase::Running,
+        api::ScanState::Queued | api::ScanState::Running | api::ScanState::Paused => {
+            ScanPhase::Running
+        }
         api::ScanState::Completed => ScanPhase::Done,
         api::ScanState::Cancelled => ScanPhase::Cancelled,
         api::ScanState::Failed => ScanPhase::Failed,
@@ -100,7 +101,8 @@ fn scan(s: Option<&api::ScanInfo>) -> ScanStatus {
         // While walking, "seen" is not the total yet, so no percentage is shown.
         files_total: (phase == ScanPhase::Done).then_some(s.files_seen),
         current: String::new(),
-        flagged: s.flagged,
+        // Null means nothing is known against them, not that they are clean.
+        flagged: s.flagged.unwrap_or(0),
     }
 }
 

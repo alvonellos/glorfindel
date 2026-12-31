@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::{
-    BackendError, Event, FileRecord, HashReport, NodeRole, NodeStatus, Quota, ScanInfo,
-    ScanRequest, ScanState, SearchPage, SearchQuery, Verdict,
+    ApplyRequest, ApplyResult, BackendError, Event, FileRecord, HashReport, NodeRole, NodeStatus,
+    QuarantineItem, Quota, ScanInfo, ScanRequest, ScanState, SearchPage, SearchQuery, Verdict,
 };
 
 /// Result of a backend call.
@@ -33,6 +33,34 @@ pub trait Backend: Send + Sync + 'static {
     async fn lookup_hash(&self, hash: String) -> Result<HashReport>;
     /// Status of each computer.
     async fn nodes(&self) -> Result<Vec<NodeStatus>>;
+    /// Hold a queued or running scan until [`Backend::resume_scan`].
+    async fn pause_scan(&self, _id: u64) -> Result<ScanInfo> {
+        Err(unsupported())
+    }
+    /// Continue a paused scan.
+    async fn resume_scan(&self, _id: u64) -> Result<ScanInfo> {
+        Err(unsupported())
+    }
+    /// Files flagged for a person to decide on, and earlier decisions.
+    async fn quarantine_items(&self) -> Result<Vec<QuarantineItem>> {
+        Err(unsupported())
+    }
+    /// Tick or untick one item. Moves nothing.
+    async fn tick_item(&self, _id: i64, _on: bool) -> Result<QuarantineItem> {
+        Err(unsupported())
+    }
+    /// Act on confirmed items. The request is already validated.
+    async fn apply(&self, _request: ApplyRequest) -> Result<Vec<ApplyResult>> {
+        Err(unsupported())
+    }
+    /// Ticked entries of the after-scan checklist.
+    async fn checklist(&self) -> Result<Vec<String>> {
+        Err(unsupported())
+    }
+    /// Tick or untick a checklist entry.
+    async fn tick_checklist(&self, _id: String, _on: bool) -> Result<Vec<String>> {
+        Err(unsupported())
+    }
     /// Files with a bad or suspicious verdict, at most `limit`.
     async fn detections(&self, limit: u32) -> Result<Vec<FileRecord>>;
     /// Request allowance per outside source.
@@ -41,8 +69,13 @@ pub trait Backend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<Event>;
 }
 
+fn unsupported() -> BackendError {
+    BackendError::Unavailable("not supported here".into())
+}
+
 #[derive(Default)]
 struct State {
+    checklist: std::collections::BTreeSet<String>,
     scans: Vec<ScanInfo>,
     files: Vec<FileRecord>,
     nodes: Vec<NodeStatus>,
@@ -117,10 +150,15 @@ impl MemoryBackend {
         let scan = {
             let mut s = self.lock();
             let scan = running(&mut s.scans, scan_id)?;
+            if scan.state == ScanState::Paused {
+                return Err(BackendError::Conflict("scan is paused".into()));
+            }
             scan.state = ScanState::Running;
             scan.files_seen += 1;
             scan.files_hashed += 1;
-            scan.flagged += u64::from(flagged);
+            if flagged {
+                scan.flagged = Some(scan.flagged.unwrap_or(0) + 1);
+            }
             let scan = scan.clone();
             s.files.push(file.clone());
             scan
@@ -152,6 +190,26 @@ impl MemoryBackend {
             }
         }
         self.emit(Event::Node { node });
+    }
+
+    fn hold(&self, id: u64, pause: bool) -> Result<ScanInfo> {
+        let scan = {
+            let mut s = self.lock();
+            let scan = running(&mut s.scans, id)?;
+            if pause == (scan.state == ScanState::Paused) {
+                return Err(BackendError::Conflict(
+                    "scan is already in that state".into(),
+                ));
+            }
+            scan.state = match (pause, scan.files_seen) {
+                (true, _) => ScanState::Paused,
+                (false, 0) => ScanState::Queued,
+                (false, _) => ScanState::Running,
+            };
+            scan.clone()
+        };
+        self.emit(Event::Scan { scan: scan.clone() });
+        Ok(scan)
     }
 
     fn end(&self, id: u64, state: ScanState) -> Result<ScanInfo> {
@@ -202,7 +260,7 @@ impl Backend for MemoryBackend {
                 paths: request.paths,
                 files_seen: 0,
                 files_hashed: 0,
-                flagged: 0,
+                flagged: None,
                 started_at: now(),
                 finished_at: None,
             };
@@ -275,6 +333,30 @@ impl Backend for MemoryBackend {
         Ok(self.lock().nodes.clone())
     }
 
+    async fn pause_scan(&self, id: u64) -> Result<ScanInfo> {
+        self.hold(id, true)
+    }
+
+    async fn resume_scan(&self, id: u64) -> Result<ScanInfo> {
+        self.hold(id, false)
+    }
+
+    async fn checklist(&self) -> Result<Vec<String>> {
+        Ok(self.lock().checklist.iter().cloned().collect())
+    }
+
+    async fn tick_checklist(&self, id: String, on: bool) -> Result<Vec<String>> {
+        {
+            let mut s = self.lock();
+            if on {
+                s.checklist.insert(id);
+            } else {
+                s.checklist.remove(&id);
+            }
+        }
+        self.checklist().await
+    }
+
     async fn detections(&self, limit: u32) -> Result<Vec<FileRecord>> {
         let s = self.lock();
         let bad = |f: &&FileRecord| matches!(f.verdict, Verdict::KnownBad | Verdict::Suspicious);
@@ -310,6 +392,7 @@ mod tests {
             verdict,
             sources: Vec::new(),
             node: "local".into(),
+            ..FileRecord::default()
         }
     }
 
@@ -323,9 +406,10 @@ mod tests {
         let mut rx = b.subscribe();
         let id = scan(&b).await;
         b.add_file(id, file("/x/evil", Verdict::KnownBad)).unwrap();
-        b.add_file(id, file("/x/ok", Verdict::KnownGood)).unwrap();
+        b.add_file(id, file("/x/ok", Verdict::KnownSoftware))
+            .unwrap();
         let s = b.get_scan(id).await.unwrap();
-        assert_eq!((s.files_seen, s.files_hashed, s.flagged), (2, 2, 1));
+        assert_eq!((s.files_seen, s.files_hashed, s.flagged), (2, 2, Some(1)));
         assert_eq!(s.state, ScanState::Running);
         assert!(matches!(rx.recv().await.unwrap(), Event::Scan { .. }));
         assert!(matches!(rx.recv().await.unwrap(), Event::Detection { .. }));
@@ -378,10 +462,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_and_resume() {
+        let b = MemoryBackend::new();
+        let id = scan(&b).await;
+        assert!(matches!(
+            b.resume_scan(id).await,
+            Err(BackendError::Conflict(_))
+        ));
+        assert_eq!(b.pause_scan(id).await.unwrap().state, ScanState::Paused);
+        assert!(b.pause_scan(id).await.is_err());
+        assert!(b.add_file(id, file("/x", Verdict::Unknown)).is_err());
+        assert_eq!(b.resume_scan(id).await.unwrap().state, ScanState::Queued);
+        b.add_file(id, file("/x", Verdict::Unknown)).unwrap();
+        b.pause_scan(id).await.unwrap();
+        assert_eq!(b.resume_scan(id).await.unwrap().state, ScanState::Running);
+        b.pause_scan(id).await.unwrap();
+        assert_eq!(b.cancel_scan(id).await.unwrap().state, ScanState::Cancelled);
+        assert!(b.pause_scan(id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn checklist_ticks() {
+        let b = MemoryBackend::new();
+        assert_eq!(b.tick_checklist("b".into(), true).await.unwrap(), ["b"]);
+        assert_eq!(
+            b.tick_checklist("a".into(), true).await.unwrap(),
+            ["a", "b"]
+        );
+        assert_eq!(b.tick_checklist("b".into(), false).await.unwrap(), ["a"]);
+        assert!(matches!(
+            b.quarantine_items().await,
+            Err(BackendError::Unavailable(_))
+        ));
+        assert!(b.tick_item(1, true).await.is_err());
+    }
+
+    #[tokio::test]
     async fn detections_and_quotas() {
         let b = MemoryBackend::new();
         let id = scan(&b).await;
-        b.add_file(id, file("/ok", Verdict::KnownGood)).unwrap();
+        b.add_file(id, file("/ok", Verdict::KnownSoftware)).unwrap();
         b.add_file(id, file("/bad", Verdict::KnownBad)).unwrap();
         b.add_file(id, file("/odd", Verdict::Suspicious)).unwrap();
         assert_eq!(b.detections(10).await.unwrap().len(), 2);
@@ -428,10 +548,11 @@ mod tests {
         let id = scan(&b).await;
         let unknown = b.lookup_hash("a".repeat(64)).await.unwrap();
         assert_eq!(unknown.verdict, Verdict::Unknown);
-        b.add_file(id, file("/good", Verdict::KnownGood)).unwrap();
+        b.add_file(id, file("/good", Verdict::KnownSoftware))
+            .unwrap();
         assert_eq!(
             b.lookup_hash("c".repeat(32)).await.unwrap().verdict,
-            Verdict::KnownGood
+            Verdict::KnownSoftware
         );
         b.add_file(id, file("/bad", Verdict::KnownBad)).unwrap();
         let r = b.lookup_hash("b".repeat(40)).await.unwrap();

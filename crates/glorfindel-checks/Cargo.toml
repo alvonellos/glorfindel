@@ -1,4 +1,4 @@
-# 2026-12-31 (Claude, for alvonellos): read-only system checks, kept free of the core crates so it can be built and tested alone.
+# 2026-12-31 (Claude, for alvonellos): system checks, kept free of the core crates so they can be built and tested alone.
 [package]
 name = "glorfindel-checks"
 version.workspace = true
@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Browser, startup, firewall and power checks for glorfindel"
+description = "Browser, startup, firewall, remote access, DNS and power checks for glorfindel"
+publish.workspace = true
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 plist = "1"
+# Firefox stores its search settings as LZ4.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+
+[dev-dependencies]
+lz4_flex = "0.11"
 
 [lints]
 workspace = true

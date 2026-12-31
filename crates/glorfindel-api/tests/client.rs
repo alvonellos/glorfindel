@@ -19,7 +19,7 @@ async fn every_call() {
         .add_file(scan.id, file("/x/a b&c", Verdict::Suspicious))
         .unwrap();
     assert_eq!(c.list_scans().await.unwrap().len(), 1);
-    assert_eq!(c.get_scan(scan.id).await.unwrap().flagged, 1);
+    assert_eq!(c.get_scan(scan.id).await.unwrap().flagged, Some(1));
     // Characters with meaning in URLs must survive the query string.
     let page = c.search(&SearchQuery::new("a b&c")).await.unwrap();
     assert_eq!(page.items.len(), 1);
@@ -118,4 +118,39 @@ async fn a_slow_listener_is_told_it_missed_events() {
         false
     });
     assert!(lagged.await.unwrap());
+}
+
+#[tokio::test]
+async fn pause_resume_checklist_and_quarantine_calls() {
+    let s = server().await;
+    let c = Client::new(s.http, s.token.clone());
+    let scan = c.start_scan(&ScanRequest::new(["/x"])).await.unwrap();
+    assert_eq!(
+        c.pause_scan(scan.id).await.unwrap().state,
+        ScanState::Paused
+    );
+    assert_eq!(
+        c.resume_scan(scan.id).await.unwrap().state,
+        ScanState::Queued
+    );
+    assert_eq!(c.tick_checklist("patch", true).await.unwrap(), ["patch"]);
+    assert_eq!(c.checklist().await.unwrap(), ["patch"]);
+    assert!(c.tick_checklist("../scans", true).await.is_err());
+    let unavailable = |e: ClientError| match e {
+        ClientError::Api(e) => assert_eq!(e.code, ErrorCode::Unavailable),
+        other => panic!("{other:?}"),
+    };
+    unavailable(c.quarantine_items().await.unwrap_err());
+    unavailable(c.tick_item(1, true).await.unwrap_err());
+    let mut request = glorfindel_api::ApplyRequest {
+        action: glorfindel_api::QuarantineAction::Quarantine,
+        ids: vec![1],
+        confirm: false,
+    };
+    match c.apply(&request).await {
+        Err(ClientError::Api(e)) => assert_eq!(e.code, ErrorCode::BadRequest),
+        other => panic!("{other:?}"),
+    }
+    request.confirm = true;
+    unavailable(c.apply(&request).await.unwrap_err());
 }

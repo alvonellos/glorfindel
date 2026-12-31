@@ -33,7 +33,7 @@ keyring = { version = "3", features = ["windows-native"], optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"], optional = true }
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-keyring = { version = "3", features = ["linux-native-async-persistent", "async-io", "crypto-rust"], optional = true }
+keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust", "vendored"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

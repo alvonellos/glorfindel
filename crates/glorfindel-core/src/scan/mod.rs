@@ -233,8 +233,9 @@ struct Unsaved {
 impl Unsaved {
     fn add(&mut self, path: String, outcome: Outcome, progress: &mut Progress) {
         match outcome {
-            Outcome::Folder(items) => {
+            Outcome::Folder { items, complete } => {
                 progress.folders += 1;
+                progress.closed_folders += u64::from(!complete);
                 self.found.extend(items);
             }
             Outcome::ClosedFolder => progress.closed_folders += 1,
@@ -294,7 +295,10 @@ fn drain(
                     let job = jobs.lock().map(|jobs| jobs.recv());
                     let Ok(Ok(job)) = job else { break };
                     let path = job.item.path.clone();
-                    if send_result.send((path, worker::work(job, rules))).is_err() {
+                    if send_result
+                        .send((path, worker::work_safely(job, rules)))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -344,7 +348,7 @@ fn drain(
             match results.recv_timeout(SAVE_EVERY) {
                 Ok((path, outcome)) => {
                     busy -= 1;
-                    if matches!(outcome, Outcome::Folder(_) | Outcome::ClosedFolder) {
+                    if matches!(outcome, Outcome::Folder { .. } | Outcome::ClosedFolder) {
                         open_folders -= 1;
                         // Queue what was found before choosing what comes next.
                         save_now = open_folders == 0;

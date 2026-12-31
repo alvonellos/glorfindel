@@ -47,6 +47,8 @@ pub struct NetConfig {
     pub follower_timeout_ms: u64,
     /// Extra wait per better-ranked computer before standing for election.
     pub stagger_ms: u64,
+    /// Silence from every other computer after which this one carries on alone.
+    pub alone_after_ms: u64,
     /// How long a lookup waits for the server, then for the peers.
     pub query_timeout_ms: u64,
     /// Wall-clock difference that raises a warning.
@@ -64,6 +66,7 @@ impl Default for NetConfig {
             leader_lease_ms: 50_000,
             follower_timeout_ms: 60_000,
             stagger_ms: 5_000,
+            alone_after_ms: 300_000,
             query_timeout_ms: 500,
             drift_warn_ms: 5_000,
             replicas: 2,
@@ -92,6 +95,10 @@ impl NetConfig {
             "follower timeout must exceed leader lease by 5% or more",
         )?;
         check(self.stagger_ms > 0, "stagger must be positive")?;
+        check(
+            self.alone_after_ms >= self.follower_timeout_ms,
+            "alone delay must be at least the follower timeout",
+        )?;
         check(self.replicas > 0, "at least one replica is required")?;
         check(
             (1..=1000).contains(&self.quota.per_day),

@@ -39,5 +39,6 @@ pub fn file(path: &str, verdict: Verdict) -> FileRecord {
         verdict,
         sources: vec![],
         node: "local".into(),
+        ..FileRecord::default()
     }
 }

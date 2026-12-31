@@ -10,6 +10,8 @@ edition = "2024"
 rust-version = "1.95"
 license = "Unlicense"
 repository = "https://github.com/alvonellos/glorfindel"
+# Released as programs on GitHub, not as libraries on crates.io.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -22,7 +24,8 @@ all = { level = "warn", priority = -1 }
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive", "env"] }
 getrandom = "0.3"
-glorfindel-core = { path = "crates/glorfindel-core", version = "0.1.0" }
+glorfindel-core = { path = "crates/glorfindel-core" }
+glorfindel-winfile = { path = "crates/glorfindel-winfile" }
 infer = "0.22"
 libc = "0.2"
 lnk = "0.7"

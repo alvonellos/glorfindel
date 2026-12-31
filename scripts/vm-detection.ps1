@@ -120,11 +120,12 @@ try {
     }
     $deadline = (Get-Date).AddMinutes($WaitMinutes)
     $check = Invoke-Glorfindel check --limit 500
-    while ($check.Code -eq 1 -and (Get-Date) -lt $deadline -and -not ($check.Text -match 'no API key')) {
+    # Code 3 is a detection, and some files may still be waiting.
+    while ($check.Code -in 1, 3 -and (Get-Date) -lt $deadline -and -not ($check.Text -match 'no API key')) {
         Start-Sleep -Seconds 61
         $check = Invoke-Glorfindel check --limit 500
     }
-    if ($check.Code -gt 1) { throw "the lookup failed: $($check.Text -join ' ')" }
+    if ($check.Code -notin 0, 1, 3) { throw "the lookup failed: $($check.Text -join ' ')" }
     $note = "Lookup finished with code $($check.Code). " + (($check.Text | Select-Object -Last 3) -join ' ')
 
     if (Test-Path -LiteralPath $eicarPath) { Test-File $eicarPath 'eicar.com' $eicarHash }

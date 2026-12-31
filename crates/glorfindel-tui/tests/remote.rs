@@ -88,6 +88,7 @@ fn found(path: &str, v: Api) -> FileRecord {
             detail: "60 of 72 engines".into(),
         }],
         node: "local".into(),
+        ..FileRecord::default()
     }
 }
 
@@ -208,9 +209,8 @@ fn losing_the_server_is_noticed() {
 }
 
 #[test]
-fn every_api_verdict_maps_to_something_and_only_known_good_is_green() {
+fn no_api_verdict_is_shown_as_known_good() {
     for v in [
-        Api::KnownGood,
         Api::KnownSoftware,
         Api::NoDetections,
         Api::KnownBad,
@@ -220,7 +220,7 @@ fn every_api_verdict_maps_to_something_and_only_known_good_is_green() {
         Api::SeenBefore,
     ] {
         for asked in [true, false] {
-            assert_eq!(verdict(v, asked) == Verdict::KnownGood, v == Api::KnownGood);
+            assert_ne!(verdict(v, asked), Verdict::KnownGood);
         }
     }
 }

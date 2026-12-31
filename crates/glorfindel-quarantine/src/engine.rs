@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audit::{Action, AuditEvent, AuditLog};
@@ -147,14 +147,7 @@ impl<'a> Engine<'a> {
         if fs::symlink_metadata(&staged).is_ok() {
             return Err(Error::WouldOverwrite(staged));
         }
-        let sealed = self
-            .vault
-            .join(format!("{}-{}.quarantine", item.id, item.sha256));
-
-        // A failed move deletes its own vault copy, so never adopt an old one.
-        if fs::symlink_metadata(&sealed).is_ok() {
-            return Err(Error::WouldOverwrite(sealed));
-        }
+        let sealed = self.free_vault_name(item);
 
         self.log(item, Action::QuarantineStart, "")?;
         self.store.begin(item.id, &staged, &sealed)?;
@@ -208,10 +201,12 @@ impl<'a> Engine<'a> {
             return self.log(&item, Action::Restored, "it was already back");
         }
         let parent = item.path.parent().unwrap_or(Path::new("."));
+        // The row could have been edited, so check before creating anything.
+        self.check_target(&item.path)?;
         fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(".glorfindel-restore-{id}"));
-        // The row could have been edited: never restore into a protected place.
+        // And again now that any links in the parent can be resolved.
         self.resolve(&item.path)?;
+        let temp = parent.join(format!(".glorfindel-restore-{id}"));
         self.log(&item, Action::RestoreStart, "")?;
         // Left by a restore that was cut short. The vault still has the file.
         if fs::symlink_metadata(&temp).is_ok() {
@@ -248,20 +243,17 @@ impl<'a> Engine<'a> {
             if item.state != State::InProgress {
                 continue;
             }
-            // The row could have been edited, so only touch the two files that a
-            // move of this item would have made, and nothing in protected places.
-            let (Ok(path), Ok(sealed)) = (self.resolve(&item.path), self.vault_entry(&item)) else {
-                continue;
-            };
-            let staged = staged_name(&path, item.id);
-            if item.staged_path.as_ref() != Some(&staged) {
+            let staged = item.staged_path.clone().unwrap_or_default();
+            let sealed = item.vault_path.clone().unwrap_or_default();
+            // Rows can be edited. Only act on names this engine would have made.
+            if !self.ours(&item, &staged, &sealed) {
                 continue;
             }
             let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
             let state = if exists(&staged) {
-                // The original still exists: undo, and discard a partial copy.
-                // Something new may be at the original path. Leave this one
-                // for a person and carry on with the rest.
+                // The original still exists: undo, and discard the copy.
+                // Something new may be at the original path. Leave this one for
+                // a person and carry on with the rest.
                 if publish(&staged, &item.path).is_err() {
                     continue;
                 }
@@ -269,7 +261,19 @@ impl<'a> Engine<'a> {
                     remove(&sealed)?;
                 }
                 State::Flagged
-            } else if !exists(&item.path) && exists(&sealed) {
+            } else if exists(&item.path) {
+                // Delete the copy only if the judged bytes are still in place.
+                // Otherwise the copy may be all that is left of them.
+                let intact = vault::sha256_file(&item.path).is_ok_and(|h| h == item.sha256);
+                if intact && exists(&sealed) {
+                    remove(&sealed)?;
+                }
+                if !intact && vault::verify(&sealed, &item.sha256).is_ok() {
+                    State::Quarantined
+                } else {
+                    State::Flagged
+                }
+            } else if exists(&sealed) {
                 State::Quarantined
             } else {
                 State::Flagged
@@ -279,6 +283,52 @@ impl<'a> Engine<'a> {
             repaired.push(item.id);
         }
         Ok(repaired)
+    }
+
+    /// Whether both paths of an unfinished move are ones this engine writes.
+    fn ours(&self, item: &Item, staged: &Path, sealed: &Path) -> bool {
+        let prefix = format!("{}-", item.id);
+        let vault_ok = sealed.parent() == Some(self.vault.as_path())
+            && sealed
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix));
+        let expected = item
+            .path
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .zip(item.path.file_name())
+            .map(|(parent, name)| staged_name(&parent.join(name), item.id));
+        vault_ok && expected.as_deref() == Some(staged)
+    }
+
+    /// A vault name nothing uses yet, so a left-over copy never blocks a move.
+    fn free_vault_name(&self, item: &Item) -> PathBuf {
+        let base = format!("{}-{}", item.id, item.sha256);
+        let mut path = self.vault.join(format!("{base}.quarantine"));
+        let mut n = 0u32;
+        while fs::symlink_metadata(&path).is_ok() {
+            n += 1;
+            path = self.vault.join(format!("{base}.{n}.quarantine"));
+        }
+        path
+    }
+
+    /// Apply protection to a path whose folders may not exist yet.
+    fn check_target(&self, path: &Path) -> Result<(), Error> {
+        let refused = || Error::Protected(path.to_path_buf());
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(refused());
+        }
+        let base = path
+            .ancestors()
+            .skip(1)
+            .find(|p| fs::symlink_metadata(p).is_ok())
+            .ok_or_else(refused)?;
+        let rest = path.strip_prefix(base).map_err(|_| refused())?;
+        if self.protect.is_protected(&base.canonicalize()?.join(rest)) {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     fn expect(&self, id: i64, state: State) -> Result<Item, Error> {
@@ -329,7 +379,7 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// The name a file has while it is being moved to the vault.
+/// The temporary name beside the original during a move.
 fn staged_name(path: &Path, id: i64) -> PathBuf {
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());

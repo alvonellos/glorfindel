@@ -8,3 +8,5 @@
 - `glorfindel import-hashes` adds downloaded lists to a local database that counts queries and hits.
 - `glorfindel upload` sends one file, only after a person types `upload`.
 - Ignored live tests for VirusTotal (`tests/live.rs`).
+- Audit fixes: VirusTotal is asked about known files by default; a report with no engine results
+  is retried; `check` exits 3 on a detection and prints every copy; new `glorfindel detections`.

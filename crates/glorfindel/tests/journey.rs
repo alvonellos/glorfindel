@@ -95,7 +95,7 @@ fn a_bad_file_is_found_quarantined_and_restored() {
     computer.fake.add_malware(&sha256);
 
     let (code, text) = computer.run(&["check"]);
-    assert_eq!(code, 0, "{text}");
+    assert_eq!(code, 3, "a detection has its own exit code: {text}");
     let verdict = text.lines().find(|l| l.starts_with(&sha256)).expect(&text);
     assert!(verdict.contains("Malicious"), "{verdict}");
     let (_, shown) = computer.run(&["lookup", fine.to_str().unwrap()]);

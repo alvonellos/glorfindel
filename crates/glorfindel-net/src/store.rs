@@ -23,6 +23,8 @@ pub struct Durable {
     pub term: u64,
     /// Who got this computer's vote in `term`.
     pub voted_for: Option<NodeId>,
+    /// Digest of the member list every member has been seen to hold.
+    pub activated: Option<[u8; 32]>,
     /// Spent outside-service quota.
     pub quota: QuotaLog,
 }

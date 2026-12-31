@@ -1,6 +1,7 @@
 # glorfindel hash lookup settings. API keys do NOT go here; run
 #   glorfindel-lookup set-key virustotal
-skip_virustotal_for_known = true
+# true saves quota but never asks VirusTotal about listed hacking tools
+skip_virustotal_for_known = false
 malicious_threshold = 3
 # nsrl_database = "D:/nsrl/RDS_modern_minimal.db"
 

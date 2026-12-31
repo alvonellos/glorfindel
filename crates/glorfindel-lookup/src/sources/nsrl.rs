@@ -1,5 +1,5 @@
 //! NIST NSRL, offline: query a downloaded RDSv3 SQLite set. Nothing leaves the
-//! machine. Get the files from https://www.nist.gov/itl/ssd/software-quality-group/national-software-reference-library-nsrl
+//! machine. Get the files from <https://www.nist.gov/itl/ssd/software-quality-group/national-software-reference-library-nsrl>
 //!
 //! 2026-12-31 (Claude): the RDS ships a `FILE` table with upper-case hex. Check
 //! it has an index on the column you search, or each lookup scans the table.

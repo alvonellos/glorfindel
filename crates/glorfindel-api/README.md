@@ -13,8 +13,14 @@ curl -H "Authorization: Bearer $(cat api.token)" http://127.0.0.1:7878/v1/nodes
 The demo uses the in-memory backend, so it scans nothing by itself.
 
 On real data, run `cargo run -p glorfindel-server` instead. It prints the
-addresses and the token file. Detections listing answers `unavailable` there
-until the engine's index can query by verdict.
+addresses and the token file.
+
+`flagged` and detections only reflect what outside sources have already said.
+None of the verdicts means clean.
+
+Pause holds the scan thread, so scans queued behind a paused one wait. Ticks
+change rows only; files move through `POST /v1/quarantine/apply` with
+`confirm: true`, which is refused while a scan is running.
 
 ## HTTP
 
@@ -43,8 +49,7 @@ Implement `Backend`, then call `http::serve` and `socket::serve`.
 
 ## Known limits
 
-- The engine emits scan progress but no `detection` events yet; lookups are not
-  wired into the server.
+- Detection events arrive when a scan ends; lookups are not run by the server.
 - The VirusTotal limits reported are the free-tier defaults (500 a day, 4 a minute).
 
 - Any program running as you can read the token file.

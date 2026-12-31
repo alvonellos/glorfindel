@@ -15,17 +15,29 @@ The five-computer network. 2026-12-31, Claude (for alvonellos).
 | Two copies of each shard, full copy on the server | Rendezvous hashing, so little moves when a computer leaves. |
 | "Clean" is believed only from the leader and only with a matching SHA-256 | The fast hash samples three places, so two files can share it. |
 
-## Wiring it up
-1. Each computer makes an `Identity` seed and stores it (the caller protects it).
-2. `Invite` and `JoinRequest` build the `Roster`. `speed` is a number you supply.
-3. `Node::new`, `SignedCipher::new(.., node.boot())`, `udp::Runner`; call `step` in a loop.
-4. Before a VirusTotal call: `node.reserve`, then call when `Event::QuotaGranted` arrives.
+## Using it from the command line
+| Command | What it does |
+|---|---|
+| `glorfindel net init` | Starts a cluster and shows the invite code |
+| `glorfindel net invite` | Waits for computers that have the code and adds them |
+| `glorfindel net join CODE` | Joins. Allow UDP port 47474 in the firewall |
+| `glorfindel net run [--check]` | Takes part. With `--check`, the server asks outside sources |
+
+`--find multicast` or `both` changes discovery; `--peer IP:PORT` reaches across a VPN.
+`--snmp 127.0.0.1:1161 --snmp-community X` serves read-only statistics (off by default;
+SNMP v2c sends the community unencrypted).
+
+Packets are signed by a session key with a 24 hour certificate that the computer's
+long-term key issues. After five minutes of silence a computer says it is alone and
+carries on.
 
 ## Not done yet, and limits
-* No command line or screen for pairing; speed is not measured automatically.
-* Tested on Linux only, never across physical machines or on Windows.
-* `HashCache` needs an adapter to the core SQLite index; `MemCache` does not bound its number of keys.
-* The quota log is separate from the core ledger's `Event::Request`.
+* A changed member list takes effect only when every computer on it has been seen with it, so
+  run `net join` again on the others. Removing a computer needs a new invite code everywhere.
+* The identity and invite files are readable only by the user, but not sealed with DPAPI or a keychain.
+* Tested on Linux only, never across physical machines or on Windows. Multicast delivery is untested.
+* A clock more than two hours wrong makes a computer's packets refused.
 * A paired computer that is compromised and fairly elected is trusted as server.
 * If the wall clock jumps forward while the program is stopped, old quota entries age early.
 * A restarted computer may accept one replayed packet from before; terms and request numbers limit the effect.
+* The shared quota count sits beside the per-computer `Event::Request` records in each ledger.

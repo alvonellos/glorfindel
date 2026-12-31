@@ -108,7 +108,7 @@ async fn scan_search_and_look_up_over_http() {
         (quotas[0].used_today, quotas[0].daily_limit),
         (0, Some(500))
     );
-    assert!(client.detections().await.is_err(), "not an empty all-clear");
+    assert!(client.detections().await.unwrap().is_empty());
     assert_eq!(client.list_scans().await.unwrap().len(), 1);
 }
 

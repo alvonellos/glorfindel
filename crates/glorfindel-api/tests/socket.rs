@@ -71,7 +71,7 @@ async fn every_operation() {
         .await;
     assert_eq!((&r["id"], &r["result"]["id"]), (&json!(1), &json!(1)));
     s.backend
-        .add_file(1, file("/x/a", Verdict::KnownGood))
+        .add_file(1, file("/x/a", Verdict::KnownSoftware))
         .unwrap();
     let r = c.ask(json!({"id": 2, "op": "list_scans"})).await;
     assert_eq!(r["result"].as_array().unwrap().len(), 1);
@@ -87,7 +87,7 @@ async fn every_operation() {
     let r = c
         .ask(json!({"id": 5, "op": "lookup_hash", "params": {"hash": hash}}))
         .await;
-    assert_eq!(r["result"]["verdict"], "known_good");
+    assert_eq!(r["result"]["verdict"], "known_software");
     let r = c.ask(json!({"id": 6, "op": "nodes"})).await;
     assert_eq!(r["result"][0]["id"], "local");
     let r = c.ask(json!({"id": 8, "op": "detections"})).await;

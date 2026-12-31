@@ -3,16 +3,21 @@
 //! | Method | Path | Answer |
 //! |---|---|---|
 //! | GET | `/v1/health` | `{"status":"ok","api_version":1}` (no token) |
-//! | POST | `/v1/scans` | 201 [`ScanInfo`](crate::ScanInfo) |
+//! | POST | `/v1/scans` | 201 [`ScanInfo`] |
 //! | GET | `/v1/scans` | `[ScanInfo]` |
 //! | GET | `/v1/scans/{id}` | `ScanInfo` |
 //! | POST | `/v1/scans/{id}/cancel` | `ScanInfo` |
+//! | POST | `/v1/scans/{id}/pause`, `/resume` | `ScanInfo` |
+//! | GET | `/v1/quarantine` | `[QuarantineItem]` |
+//! | PUT | `/v1/quarantine/{id}/selected` `{"on":true}` | `QuarantineItem` |
+//! | POST | `/v1/quarantine/apply` `{"action","ids","confirm":true}` | `[ApplyResult]` |
+//! | GET, PUT | `/v1/checklist`, `/v1/checklist/{id}` `{"on":true}` | ticked ids |
 //! | GET | `/v1/search?q=&limit=&cursor=` | [`SearchPage`](crate::SearchPage) |
 //! | GET | `/v1/hashes/{hex}` | [`HashReport`](crate::HashReport) |
 //! | GET | `/v1/nodes` | `[NodeStatus]` |
 //! | GET | `/v1/detections` | `[FileRecord]`, at most 500 |
 //! | GET | `/v1/quotas` | `[Quota]` |
-//! | GET | `/v1/events` | WebSocket of [`Event`](crate::Event) JSON |
+//! | GET | `/v1/events` | WebSocket of [`Event`] JSON |
 //!
 //! Every request needs a loopback `Host` and no `Origin` header; all but
 //! health need `Authorization: Bearer <token>`.
@@ -31,7 +36,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -122,6 +127,13 @@ pub fn router(backend: Arc<dyn Backend>, token: Token) -> Router {
         .route("/v1/scans", post(start_scan).get(list_scans))
         .route("/v1/scans/{id}", get(get_scan))
         .route("/v1/scans/{id}/cancel", post(cancel_scan))
+        .route("/v1/scans/{id}/pause", post(pause_scan))
+        .route("/v1/scans/{id}/resume", post(resume_scan))
+        .route("/v1/quarantine", get(quarantine_items))
+        .route("/v1/quarantine/{id}/selected", put(tick_item))
+        .route("/v1/quarantine/apply", post(apply))
+        .route("/v1/checklist", get(checklist))
+        .route("/v1/checklist/{id}", put(tick_checklist))
         .route("/v1/search", get(search))
         .route("/v1/hashes/{hash}", get(lookup))
         .route("/v1/nodes", get(nodes))
@@ -229,6 +241,55 @@ async fn cancel_scan(
     id: Result<Path<u64>, PathRejection>,
 ) -> Reply<ScanInfo> {
     Ok(Json(app.backend.cancel_scan(scan_id(id)?).await?))
+}
+
+async fn pause_scan(
+    State(app): State<App>,
+    id: Result<Path<u64>, PathRejection>,
+) -> Reply<ScanInfo> {
+    Ok(Json(app.backend.pause_scan(scan_id(id)?).await?))
+}
+
+async fn resume_scan(
+    State(app): State<App>,
+    id: Result<Path<u64>, PathRejection>,
+) -> Reply<ScanInfo> {
+    Ok(Json(app.backend.resume_scan(scan_id(id)?).await?))
+}
+
+fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("bad JSON: {e}")))
+}
+
+async fn quarantine_items(State(app): State<App>) -> Reply<Vec<crate::QuarantineItem>> {
+    Ok(Json(app.backend.quarantine_items().await?))
+}
+
+async fn tick_item(
+    State(app): State<App>,
+    id: Result<Path<i64>, PathRejection>,
+    body: Bytes,
+) -> Reply<crate::QuarantineItem> {
+    let Path(id) = id.map_err(|_| ApiError::bad_request("item id must be a number"))?;
+    let tick: crate::Tick = json_body(&body)?;
+    Ok(Json(app.backend.tick_item(id, tick.on).await?))
+}
+
+async fn apply(State(app): State<App>, body: Bytes) -> Reply<Vec<crate::ApplyResult>> {
+    Ok(Json(ops::apply(&*app.backend, json_body(&body)?).await?))
+}
+
+async fn checklist(State(app): State<App>) -> Reply<Vec<String>> {
+    Ok(Json(app.backend.checklist().await?))
+}
+
+async fn tick_checklist(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Reply<Vec<String>> {
+    let tick: crate::Tick = json_body(&body)?;
+    Ok(Json(ops::tick_checklist(&*app.backend, id, tick.on).await?))
 }
 
 async fn search(

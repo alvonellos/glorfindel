@@ -88,6 +88,13 @@ pub enum Event {
         /// Its clock minus ours.
         offset_ms: i64,
     },
+    /// No other computer has been heard for a long while: carry on scanning
+    /// alone. Heartbeats continue, so others can still find this one.
+    Alone,
+    /// Another computer was heard again after [`Event::Alone`].
+    NoLongerAlone,
+    /// A computer that knows the invite code asks to be added.
+    JoinRequested(crate::roster::Member),
     /// State could not be saved; the node stays silent rather than forget.
     StorageFailed(String),
 }
@@ -161,6 +168,8 @@ struct Pending {
     awaiting: BTreeSet<NodeId>,
     /// Calm answers held back in case a later one is alarming.
     held: Vec<Record>,
+    /// What our own cache said, used if nobody else knows the file.
+    cached: Vec<Record>,
 }
 
 struct Peer {
@@ -187,6 +196,11 @@ pub struct Node<S: StateStore, C: HashCache> {
     /// Earliest time of this node's next own campaign, before rank delay.
     campaign_after: u64,
     next_status: u64,
+    /// Last time any other member was heard.
+    heard_at: u64,
+    alone: bool,
+    /// Members heard since start, until the member list is activated.
+    met: BTreeSet<NodeId>,
     status: Status,
     peers: BTreeMap<NodeId, Peer>,
     pending: BTreeMap<u64, Pending>,
@@ -208,7 +222,9 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         let id = identity.id();
         roster.get(id).ok_or(NodeError::NotMember)?;
         let mut state = store.load()?;
-        state.boot += 1;
+        // The clock keeps this rising even if the state file is lost, so that
+        // peers do not mistake a reinstalled computer for a replay.
+        state.boot = state.boot.saturating_add(1).max(now.unix_ms);
         store.save(&state)?;
         let wait = if roster.members().len() == 1 {
             0
@@ -229,6 +245,9 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
             loyal_until: now.mono_ms + wait,
             campaign_after: now.mono_ms + wait,
             next_status: now.mono_ms,
+            heard_at: now.mono_ms,
+            alone: false,
+            met: BTreeSet::new(),
             status: Status::default(),
             peers: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -268,6 +287,20 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
     /// Sets the figures broadcast in the next status message.
     pub fn set_status(&mut self, status: Status) {
         self.status = status;
+    }
+
+    /// Whether every member has been seen holding this member list. Until then
+    /// this computer neither votes nor stands, so that a list changed on some
+    /// computers only can never produce a second server beside the old one.
+    pub fn is_activated(&self) -> bool {
+        self.roster.members().len() == 1 || self.state.activated == Some(self.roster.digest())
+    }
+
+    fn activate(&mut self, out: &mut Vec<Action>) {
+        if self.state.activated != Some(self.roster.digest()) {
+            self.state.activated = Some(self.roster.digest());
+            self.save(out);
+        }
     }
 
     /// True only while the lease is valid; check right before outside calls.
@@ -320,13 +353,18 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         self.last_tick = now;
         if now.mono_ms >= self.next_status {
             self.next_status = now.mono_ms + self.config.heartbeat_ms;
-            if self.roster.members().len() > 1 {
+            // Sent even by a lone computer, so that others can find it.
+            {
                 let mut status = self.status.clone();
                 status.unix_ms = now.unix_ms;
                 status.leader = self.is_leader(now);
                 status.open_sockets.truncate(MAX_SOCKETS);
                 out.push(broadcast(Message::Status(status)));
             }
+        }
+        if !self.alone && now.mono_ms.saturating_sub(self.heard_at) >= self.config.alone_after_ms {
+            self.alone = true;
+            out.push(Action::Emit(Event::Alone));
         }
         self.grant(now, &mut out);
         match &self.role {
@@ -336,7 +374,7 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
                 }
             }
             _ => {
-                if now.mono_ms >= self.campaign_time() {
+                if self.is_activated() && now.mono_ms >= self.campaign_time() {
                     self.pre_campaign(now, &mut out);
                 }
             }
@@ -555,6 +593,17 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         if claimed > self.state.term.saturating_add(MAX_TERM_JUMP) {
             return out;
         }
+        self.heard_at = now.mono_ms;
+        // The sealer only passes on packets made with the same member list.
+        if !self.is_activated() {
+            self.met.insert(from);
+            if self.met.len() + 1 == self.roster.members().len() {
+                self.activate(&mut out);
+            }
+        }
+        if std::mem::take(&mut self.alone) {
+            out.push(Action::Emit(Event::NoLongerAlone));
+        }
         let leading = self.is_leader(now);
         let loyal = leading || now.mono_ms < self.loyal_until;
         match message {
@@ -575,7 +624,7 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
                 );
             }
             Message::PreVote { term } => {
-                if !loyal && term > self.state.term {
+                if !loyal && self.is_activated() && term > self.state.term {
                     out.push(send(from, Message::PreVoteGranted { term }));
                 }
             }
@@ -696,6 +745,9 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         loyal: bool,
         out: &mut Vec<Action>,
     ) {
+        if !self.is_activated() {
+            return;
+        }
         // While loyal, do not even adopt the term: that would disturb the leader.
         if loyal && !(term == self.state.term && self.state.voted_for == Some(from)) {
             return;
@@ -759,6 +811,8 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
             self.adopt(term, out);
         }
         self.step_down(out);
+        // A proven leader was elected only after everyone held this list.
+        self.activate(out);
         let changed = self.leader != Some(from);
         self.leader = Some(from);
         self.state.voted_for = Some(from);
@@ -782,22 +836,30 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         ));
     }
 
-    /// Starts a lookup: own cache, then the server, then everyone else.
+    /// Starts a lookup: own cache, then the server, then everyone else. A
+    /// cached record that is not alarming is checked with the others again,
+    /// because someone may since have learned something worse.
     pub fn lookup(&mut self, now: Now, key: FileKey) -> Vec<Action> {
-        let records = self.cache.get(&key);
-        if !records.is_empty() {
+        let cached = self.cache.get(&key);
+        let local = |records| {
             let resolution = Resolution {
                 records,
                 source: Source::Local,
             };
-            return vec![Action::Emit(Event::Found { key, resolution })];
+            vec![Action::Emit(Event::Found { key, resolution })]
+        };
+        let alarming = cached.iter().any(|r| r.verdict >= Verdict::Suspicious);
+        let alone = self.roster.members().len() == 1;
+        if !cached.is_empty() && (alarming || alone || self.is_leader(now)) {
+            return local(cached);
         }
         let mut bytes = [0; 8];
-        if self.roster.members().len() == 1
-            || self.pending.len() >= MAX_PENDING
-            || getrandom::fill(&mut bytes).is_err()
-        {
-            return vec![Action::Emit(Event::Unknown(key))];
+        if alone || self.pending.len() >= MAX_PENDING || getrandom::fill(&mut bytes).is_err() {
+            return if cached.is_empty() {
+                vec![Action::Emit(Event::Unknown(key))]
+            } else {
+                local(cached)
+            };
         }
         let request = u64::from_le_bytes(bytes);
         let mut p = Pending {
@@ -806,6 +868,7 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
             server_only: true,
             awaiting: BTreeSet::new(),
             held: Vec::new(),
+            cached,
         };
         let mut out = Vec::new();
         match self.leader.filter(|l| *l != self.id) {
@@ -916,6 +979,13 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
             } else if p.server_only {
                 self.ask_peers(now, request, &mut p, out);
                 self.pending.insert(request, p);
+            } else if !p.cached.is_empty() {
+                let resolution = Resolution {
+                    records: p.cached,
+                    source: Source::Local,
+                };
+                let key = p.key;
+                out.push(Action::Emit(Event::Found { key, resolution }));
             } else {
                 out.push(Action::Emit(Event::Unknown(p.key)));
             }

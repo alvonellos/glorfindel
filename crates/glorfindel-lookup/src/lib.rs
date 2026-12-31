@@ -1,7 +1,7 @@
 //! Hash-only malware reputation lookups for glorfindel.
 //!
 //! 2026-12-31 (Claude, for alvonellos): the rule this crate exists to enforce is that
-//! **lookups never send file contents**. Remote sources accept a [`Hash`] and
+//! **lookups never send file contents**. Remote sources accept a [`struct@Hash`] and
 //! nothing else, and the [`Engine`] cannot upload. The single exception is
 //! [`submit`], which a person has to run by hand and confirm for one file.
 //!

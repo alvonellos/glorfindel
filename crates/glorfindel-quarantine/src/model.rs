@@ -57,7 +57,7 @@ pub enum Error {
 /// What a scanner or definition source thinks of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Known good. Clears an earlier tick.
+    /// Listed as good. Never overrides another source's bad verdict.
     Good,
     /// Nobody knows. Nothing is flagged.
     Unknown,

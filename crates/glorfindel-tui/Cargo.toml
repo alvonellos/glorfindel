@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Terminal interface for the glorfindel hash scanner"
+publish.workspace = true
 
 [dependencies]
 glorfindel-quarantine = { path = "../glorfindel-quarantine" }
