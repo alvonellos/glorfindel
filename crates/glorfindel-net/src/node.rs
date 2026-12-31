@@ -88,6 +88,13 @@ pub enum Event {
         /// Its clock minus ours.
         offset_ms: i64,
     },
+    /// No other computer has been heard for a long while: carry on scanning
+    /// alone. Heartbeats continue, so others can still find this one.
+    Alone,
+    /// Another computer was heard again after [`Event::Alone`].
+    NoLongerAlone,
+    /// A computer that knows the invite code asks to be added.
+    JoinRequested(crate::roster::Member),
     /// State could not be saved; the node stays silent rather than forget.
     StorageFailed(String),
 }
@@ -187,6 +194,9 @@ pub struct Node<S: StateStore, C: HashCache> {
     /// Earliest time of this node's next own campaign, before rank delay.
     campaign_after: u64,
     next_status: u64,
+    /// Last time any other member was heard.
+    heard_at: u64,
+    alone: bool,
     status: Status,
     peers: BTreeMap<NodeId, Peer>,
     pending: BTreeMap<u64, Pending>,
@@ -229,6 +239,8 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
             loyal_until: now.mono_ms + wait,
             campaign_after: now.mono_ms + wait,
             next_status: now.mono_ms,
+            heard_at: now.mono_ms,
+            alone: false,
             status: Status::default(),
             peers: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -320,13 +332,18 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         self.last_tick = now;
         if now.mono_ms >= self.next_status {
             self.next_status = now.mono_ms + self.config.heartbeat_ms;
-            if self.roster.members().len() > 1 {
+            // Sent even by a lone computer, so that others can find it.
+            {
                 let mut status = self.status.clone();
                 status.unix_ms = now.unix_ms;
                 status.leader = self.is_leader(now);
                 status.open_sockets.truncate(MAX_SOCKETS);
                 out.push(broadcast(Message::Status(status)));
             }
+        }
+        if !self.alone && now.mono_ms.saturating_sub(self.heard_at) >= self.config.alone_after_ms {
+            self.alone = true;
+            out.push(Action::Emit(Event::Alone));
         }
         self.grant(now, &mut out);
         match &self.role {
@@ -554,6 +571,10 @@ impl<S: StateStore, C: HashCache> Node<S, C> {
         };
         if claimed > self.state.term.saturating_add(MAX_TERM_JUMP) {
             return out;
+        }
+        self.heard_at = now.mono_ms;
+        if std::mem::take(&mut self.alone) {
+            out.push(Action::Emit(Event::NoLongerAlone));
         }
         let leading = self.is_leader(now);
         let loyal = leading || now.mono_ms < self.loyal_until;

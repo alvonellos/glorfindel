@@ -11,7 +11,10 @@ fn a_single_computer_leads_at_once() {
     assert_eq!(sim.leaders(), [0]);
     sim.run_secs(3600);
     assert_eq!(sim.leaders(), [0]);
-    assert_eq!(sim.events[0], [Event::BecameLeader { term: 1 }]);
+    assert_eq!(
+        sim.events[0],
+        [Event::BecameLeader { term: 1 }, Event::Alone]
+    );
 }
 
 #[test]

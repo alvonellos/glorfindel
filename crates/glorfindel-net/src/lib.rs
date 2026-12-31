@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cert;
 pub mod config;
 pub mod identity;
 pub mod lookup;
@@ -40,6 +41,7 @@ pub mod quota;
 pub mod roster;
 pub mod seal;
 pub mod shard;
+pub mod snmp;
 pub mod store;
 pub mod udp;
 
