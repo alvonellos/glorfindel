@@ -109,9 +109,31 @@ impl StateStore for FileStore {
         fs::rename(&tmp, &self.path)?;
         // On Unix the rename itself is durable only once the folder is flushed.
         #[cfg(unix)]
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(dir) = self.path.parent() {
+            // A bare file name has an empty parent, which means this folder.
+            let here = dir.as_os_str().is_empty();
+            let dir = if here { std::path::Path::new(".") } else { dir };
             fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-31, Claude: a bare name has an empty parent, which cannot be opened.
+    #[test]
+    fn a_bare_file_name_is_saved_in_the_current_folder() {
+        let name = format!("glorfindel-net-test-{}.state", std::process::id());
+        let mut store = FileStore::new(PathBuf::from(&name));
+        let state = Durable {
+            term: 7,
+            ..Durable::default()
+        };
+        store.save(&state).unwrap();
+        assert_eq!(store.load().unwrap(), state);
+        fs::remove_file(name).unwrap();
     }
 }

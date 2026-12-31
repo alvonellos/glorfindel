@@ -7,7 +7,7 @@
   virus name, created, accessed. Columns drop as the window narrows.
 - No pop-ups. Help, details and the cancel question take their place in the page.
 - Space ticks a flagged file; ticks are saved in remediation.sqlite. Nothing is moved.
-- p pauses and resumes (the real server cannot pause yet).
+- p pauses and resumes, also on the real server.
 - --mock runs a pretend server with invented files.
 - Multicast, broadcast and SNMP show "-" until the network layer reports them.
 

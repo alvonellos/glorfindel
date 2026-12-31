@@ -83,6 +83,15 @@ pub enum Event {
         /// Encoded path.
         path: String,
     },
+    /// A file that did not change is now more, or less, urgent to look up: for
+    /// example because it started running. Added on 2026-12-31 (Claude), so that
+    /// a running program does not wait behind ordinary files until it is read again.
+    Priority {
+        /// Encoded path.
+        path: String,
+        /// The new urgency.
+        tier: Tier,
+    },
     /// A scan reached the end of its queue.
     ScanFinished {
         /// Identifier from [`Event::ScanStarted`].

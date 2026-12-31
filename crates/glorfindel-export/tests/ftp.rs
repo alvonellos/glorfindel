@@ -1,6 +1,6 @@
 //! FTP and FTPS against a small in-process server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -98,6 +98,18 @@ impl Server {
                     self.files.lock().unwrap().remove(arg);
                     "250 ok".into()
                 }
+                // Folders live in the same map; all that matters is the refusal.
+                "MKD" => match self.files.lock().unwrap().entry(arg.into()) {
+                    Entry::Occupied(_) => "550 already there".into(),
+                    Entry::Vacant(free) => {
+                        free.insert(Vec::new());
+                        "257 made".into()
+                    }
+                },
+                "RMD" => {
+                    self.files.lock().unwrap().remove(arg);
+                    "250 ok".into()
+                }
                 "PASV" => {
                     let l = TcpListener::bind("127.0.0.1:0").unwrap();
                     let p = l.local_addr().unwrap().port();
@@ -186,6 +198,23 @@ fn plain_ftp_publishes_verified_files_and_never_overwrites() {
         assert!(files["a.db.sha256"].starts_with(receipt.sha256.as_bytes()));
     }
     assert!(matches!(export(&db, "a.db", &to), Err(Error::Exists(_))));
+}
+
+/// 2026-12-31, Claude: from the code review of pull request 4.
+#[test]
+fn a_running_export_keeps_others_out() {
+    let server = Server::default();
+    let to = target(server.start(), "hunter2", Security::PlainTextAllowed);
+    let (_d, db) = database();
+    let theirs = BTreeMap::from([
+        ("a.db.lock".to_string(), vec![]),
+        ("a.db.partial".to_string(), b"half".to_vec()),
+    ]);
+    server.files.lock().unwrap().clone_from(&theirs);
+    let err = export(&db, "a.db", &to).unwrap_err();
+    assert!(matches!(err, Error::Reserved { .. }), "{err}");
+    assert!(err.to_string().contains("a.db.lock"));
+    assert_eq!(*server.files.lock().unwrap(), theirs, "left untouched");
 }
 
 #[test]

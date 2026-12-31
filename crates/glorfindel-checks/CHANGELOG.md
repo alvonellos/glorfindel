@@ -15,3 +15,5 @@
 - Added remote access tool detection, DNS checks, Safari extensions, Firefox default search and `user.js`.
 - Added Browser Guard install by policy with undo, and `scan --boost`.
 - Wired in as `glorfindel audit` and `glorfindel browser-guard`.
+- Fixed: quoted passwords containing `;`, `&`, `#` or spaces were only partly hidden.
+- Fixed: a crash could record somebody else's browser policy as ours, for undo to remove.

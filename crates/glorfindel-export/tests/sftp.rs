@@ -91,6 +91,8 @@ while read -r cmd a b; do
     get) cp "$remote/$a" "$b"; if [ -e "$0.corrupt" ]; then echo junk >>"$b"; fi ;;
     rename) mv "$remote/$a" "$remote/$b" ;;
     rm) rm "$remote/$a" ;;
+    mkdir) mkdir "$remote/$a" || exit 1 ;;
+    rmdir) rmdir "$remote/$a" ;;
   esac
 done
 exit 0"#;
@@ -109,6 +111,14 @@ fn emulated_upload_publishes_both_files() {
     let (dir, db, to) = setup(EMULATOR);
     send(&db, &to).unwrap();
     assert_eq!(remote_names(dir.path()), ["a.db", "a.db.sha256"]);
+}
+
+#[test]
+fn a_running_export_keeps_others_out() {
+    let (dir, db, to) = setup(EMULATOR);
+    fs::create_dir(dir.path().join("remote/a.db.lock")).unwrap();
+    assert!(matches!(send(&db, &to), Err(Error::Reserved { .. })));
+    assert_eq!(remote_names(dir.path()), ["a.db.lock"]);
 }
 
 #[test]
