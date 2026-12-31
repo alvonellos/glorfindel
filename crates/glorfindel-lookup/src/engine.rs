@@ -86,6 +86,12 @@ impl Engine {
         }
     }
 
+    /// Ask a changeable local source again. `None` if `source` isn't one.
+    pub fn recheck(&self, source: SourceId, hash: &Hash) -> Option<Result<Finding, SourceError>> {
+        let slot = self.slots.iter().find(|s| s.source.id() == source)?;
+        slot.source.recheck(hash)
+    }
+
     /// The sources in the order they are asked.
     pub fn source_ids(&self) -> Vec<SourceId> {
         self.slots.iter().map(|s| s.source.id()).collect()

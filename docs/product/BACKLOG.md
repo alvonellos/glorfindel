@@ -27,7 +27,7 @@ Every item also needs: tests (at least one test line per code line), docs, chang
 
 ## Later
 
-13 Linux, then Mac. 14 Remediation tool (aragorn), including browser clean-up, Browser Guard install and hardening, with undo.
+13 Linux, then Mac. 14 Remediation tool, including browser clean-up, Browser Guard install and hardening, with undo.
 15 Power plan change (writing, not just reading). 16 Logging network traffic over time. 17 Marker on each drive for what was scanned.
 18 Database sharding. 19 Public herd database. 20 Proof of Health on Solana (rename the abbreviation: PoH means Proof of History there). 21 Hosting.
 
