@@ -1,0 +1,28 @@
+# 2026-12-31 Claude (for alvonellos): the terminal interface lives in its own crate so
+# it can be built and tested before the core and API crates land.
+[package]
+name = "glorfindel-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Terminal interface for the glorfindel hash scanner"
+publish.workspace = true
+
+[dependencies]
+glorfindel-quarantine = { path = "../glorfindel-quarantine" }
+rusqlite.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network"] }
+glorfindel-api = { path = "../glorfindel-api" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+ratatui = "0.30"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+tempfile = "3"
+unicode-width = "0.2"
+
+[lints]
+workspace = true
