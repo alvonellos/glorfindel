@@ -8,14 +8,12 @@ use serde::{Deserialize, Serialize};
 /// ```
 /// use glorfindel_api::Verdict;
 /// assert_eq!(serde_json::to_string(&Verdict::KnownBad).unwrap(), "\"known_bad\"");
-/// assert!(!Verdict::SeenBefore.is_safe());
+/// // None of the verdicts means clean, on purpose.
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Verdict {
-    /// Listed by a trusted known-good source.
-    KnownGood,
     /// Published software, as NSRL and CIRCL list it. Those lists include
     /// hacking tools, so this does **not** mean safe.
     KnownSoftware,
@@ -26,18 +24,12 @@ pub enum Verdict {
     /// Some signal, not conclusive.
     Suspicious,
     /// Nothing is known.
+    #[default]
     Unknown,
     /// A lookup is queued.
     Pending,
     /// Seen on one of these computers before. This does **not** mean safe.
     SeenBefore,
-}
-
-impl Verdict {
-    /// Only [`Verdict::KnownGood`] counts as safe.
-    pub fn is_safe(self) -> bool {
-        matches!(self, Verdict::KnownGood)
-    }
 }
 
 /// Body of `POST /v1/scans`.
@@ -88,6 +80,8 @@ pub enum ScanState {
     Queued,
     /// Walking and hashing.
     Running,
+    /// Held by a caller until resumed. Scans queued behind it wait.
+    Paused,
     /// Finished normally.
     Completed,
     /// Stopped by a caller.
@@ -116,16 +110,18 @@ pub struct ScanInfo {
     pub files_seen: u64,
     /// Files hashed so far.
     pub files_hashed: u64,
-    /// Files with a bad or suspicious verdict.
-    pub flagged: u64,
+    /// Files already known to be bad or suspicious. `None` does **not** mean
+    /// clean: it means nothing on record says otherwise, and scanning alone
+    /// asks no outside source.
+    pub flagged: Option<u64>,
     /// Start time, seconds since the Unix epoch.
     pub started_at: u64,
     /// End time, if finished.
     pub finished_at: Option<u64>,
 }
 
-/// One file known to the scanner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One file known to the scanner. Times are seconds since the Unix epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRecord {
     /// Full path.
     pub path: String,
@@ -147,6 +143,127 @@ pub struct FileRecord {
     /// Identifier of the computer the file is on.
     #[serde(default)]
     pub node: String,
+    /// When the file was created, if the file system records it.
+    #[serde(default)]
+    pub created: Option<u64>,
+    /// When the contents last changed.
+    #[serde(default)]
+    pub modified: Option<u64>,
+    /// When the file was last read; often switched off or delayed.
+    #[serde(default)]
+    pub accessed: Option<u64>,
+    /// When the scanner last recorded this path. A file that has not changed
+    /// keeps the older date.
+    #[serde(default)]
+    pub last_seen: Option<u64>,
+    /// Engines, or failing that sources, that call it bad or suspicious.
+    #[serde(default)]
+    pub hits: u32,
+    /// Paths on this computer with these contents.
+    #[serde(default)]
+    pub seen: u64,
+    /// Computers that have these contents; `None` until the network reports it.
+    #[serde(default)]
+    pub nodes_seen: Option<u32>,
+    /// Names the sources give the malware.
+    #[serde(default)]
+    pub virus_names: Vec<String>,
+}
+
+/// A file held for a person to decide on, and what happened to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineItem {
+    /// Identifier used to tick it and to act on it.
+    pub id: i64,
+    /// Original location.
+    pub path: String,
+    /// SHA-256 of the judged contents.
+    pub sha256: String,
+    /// The tick box. A tick alone never moves anything.
+    pub selected: bool,
+    /// `flagged`, `in_progress`, `quarantined`, `restored` or `purged`.
+    pub state: String,
+    /// Who flagged it.
+    pub source: String,
+    /// Why.
+    pub reason: String,
+    /// Why the last attempt failed.
+    pub last_error: Option<String>,
+}
+
+/// What to do with ticked files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineAction {
+    /// Move into the vault. Can be undone.
+    Quarantine,
+    /// Put back.
+    Restore,
+    /// Delete the vault copy for good.
+    Purge,
+}
+
+/// Body of `POST /v1/quarantine/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyRequest {
+    /// What to do.
+    pub action: QuarantineAction,
+    /// Exactly the items the person approved.
+    pub ids: Vec<i64>,
+    /// Must be `true`: a person has confirmed.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+impl ApplyRequest {
+    /// Most items in one request.
+    pub const MAX_IDS: usize = 500;
+
+    /// Refuses anything a person has not confirmed.
+    ///
+    /// ```
+    /// use glorfindel_api::{ApplyRequest, QuarantineAction};
+    /// let mut r = ApplyRequest { action: QuarantineAction::Quarantine, ids: vec![1], confirm: false };
+    /// assert!(r.validate().is_err());
+    /// r.confirm = true;
+    /// assert!(r.validate().is_ok());
+    /// ```
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.confirm {
+            return Err("confirm must be true; nothing was changed".into());
+        }
+        if self.ids.is_empty() || self.ids.len() > Self::MAX_IDS {
+            return Err(format!("ids must hold 1 to {} entries", Self::MAX_IDS));
+        }
+        Ok(())
+    }
+}
+
+/// Result for one item of an [`ApplyRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyResult {
+    /// The item.
+    pub id: i64,
+    /// Why it failed; `None` means it worked.
+    pub error: Option<String>,
+}
+
+/// Body of the two tick routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tick {
+    /// Ticked or not.
+    pub on: bool,
+}
+
+/// True for a usable checklist entry id.
+pub fn valid_checklist_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// One source's answer about a file.
@@ -282,6 +399,8 @@ pub struct NodeStatus {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// Events are few and short-lived, so their size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// A scan started, progressed or finished.
     Scan {
@@ -328,15 +447,6 @@ pub fn normalize_hash(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_known_good_is_safe() {
-        use Verdict::*;
-        assert!(KnownGood.is_safe());
-        for v in [KnownBad, Suspicious, Unknown, Pending, SeenBefore] {
-            assert!(!v.is_safe(), "{v:?}");
-        }
-    }
 
     #[test]
     fn scan_request_limits() {
@@ -416,11 +526,6 @@ mod tests {
     fn newer_event_types_do_not_break_old_clients() {
         let e: Event = serde_json::from_str(r#"{"type":"from_the_future","x":1}"#).unwrap();
         assert_eq!(e, Event::Unsupported);
-    }
-
-    #[test]
-    fn known_software_is_not_safe() {
-        assert!(!Verdict::KnownSoftware.is_safe() && !Verdict::NoDetections.is_safe());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! [`EngineBackend`]: the real scanner behind the local API.
 //!
-//! One thread owns the [`Store`] and runs queued scans one at a time. Searches
+//! One thread owns the [`Store`] and runs queued scans one at a time. A paused
+//! scan keeps that thread, so scans queued behind it wait until it is resumed
+//! or cancelled. Searches
 //! and lookups use a second, separate connection to the SQLite index, so they
 //! answer while a scan is running.
 //!
@@ -23,25 +25,26 @@
 //! # }
 //! ```
 // 2026-12-31 Claude (for alvonellos): adapter between glorfindel-api and glorfindel-core.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use glorfindel_api::{
-    Backend, BackendError, Event, FileRecord, HashReport, NodeRole, NodeStatus, Quota, ScanInfo,
-    ScanRequest, ScanState, SearchPage, SearchQuery, SourceOpinion, Verdict,
+    ApplyRequest, ApplyResult, Backend, BackendError, Event, FileRecord, HashReport, NodeRole,
+    NodeStatus, QuarantineItem, Quota, ScanInfo, ScanRequest, ScanState, SearchPage, SearchQuery,
 };
 use glorfindel_core::{
     config::Config,
-    index::{FileRecord as Record, Index},
-    paths::decode,
+    index::Index,
+    ledger::Event as Fact,
+    paths::{decode, tidy},
     scan,
     store::Store,
-    verdict::{State, worst},
 };
 use tokio::sync::broadcast;
 
@@ -52,9 +55,17 @@ pub const MAX_HISTORY: usize = 1024;
 /// Furthest a search can page.
 pub const MAX_SEARCH_OFFSET: usize = 100_000;
 
+mod files;
+mod quarantine;
+
+use quarantine::Quarantine;
+
 struct Job {
     info: ScanInfo,
+    /// Tells the running engine to stop, for a pause or a cancel.
     stop: Arc<AtomicBool>,
+    paused: bool,
+    cancelled: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +77,15 @@ struct Jobs {
 struct Shared {
     jobs: Mutex<Jobs>,
     events: broadcast::Sender<Event>,
+}
+
+/// Where the outcome of a ledger write is reported.
+type Written = mpsc::SyncSender<Result<(), String>>;
+
+/// Work for the scan thread, which alone writes the ledger.
+enum Msg {
+    Scan(u64),
+    Write(Vec<Fact>, Option<Written>),
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -101,7 +121,8 @@ pub struct EngineBackend {
     shared: Arc<Shared>,
     reader: Arc<Mutex<Index>>,
     node: String,
-    queue: Option<mpsc::Sender<u64>>,
+    quarantine: Arc<Quarantine>,
+    queue: Option<mpsc::Sender<Msg>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -115,16 +136,64 @@ impl EngineBackend {
             jobs: Mutex::default(),
             events: broadcast::channel(256).0,
         });
+        let quarantine = Arc::new(Quarantine::open(folder)?);
         let (queue, waiting) = mpsc::channel();
         let for_worker = shared.clone();
         let worker = std::thread::spawn(move || work(store, &config, &for_worker, &waiting));
+        // Needs the scan thread, which writes the ledger.
+        quarantine.recover(&queue);
         Ok(Self {
             shared,
             reader: Arc::new(Mutex::new(reader)),
             node,
+            quarantine,
             queue: Some(queue),
             worker: Some(worker),
         })
+    }
+
+    fn set_paused(&self, id: u64, pause: bool) -> Result<ScanInfo, BackendError> {
+        let mut jobs = locked(&self.shared.jobs);
+        let job = jobs.list.iter_mut().find(|j| j.info.id == id);
+        let job = job.ok_or(BackendError::NotFound)?;
+        if job.info.state.is_finished() {
+            return Err(BackendError::Conflict("scan already finished".into()));
+        }
+        if job.paused == pause {
+            return Err(BackendError::Conflict(
+                "scan is already in that state".into(),
+            ));
+        }
+        job.paused = pause;
+        if pause {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+        // A running scan turns `paused` once the engine has stopped.
+        job.info.state = match (pause, job.info.state) {
+            (true, ScanState::Queued) => ScanState::Paused,
+            (false, ScanState::Paused) => ScanState::Queued,
+            (_, state) => state,
+        };
+        let scan = job.info.clone();
+        let _ = self.shared.events.send(Event::Scan { scan: scan.clone() });
+        Ok(scan)
+    }
+
+    fn writer(&self) -> Result<mpsc::Sender<Msg>, BackendError> {
+        self.queue
+            .clone()
+            .ok_or_else(|| BackendError::Internal("the scan thread has stopped".into()))
+    }
+
+    /// Runs quarantine work, which touches the disk, off the async threads.
+    async fn in_quarantine<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&Quarantine) -> Result<T, BackendError> + Send + 'static,
+    ) -> Result<T, BackendError> {
+        let quarantine = self.quarantine.clone();
+        tokio::task::spawn_blocking(move || task(&quarantine))
+            .await
+            .map_err(|e| BackendError::Internal(e.to_string()))?
     }
 
     /// Runs an index query off the async threads.
@@ -143,7 +212,8 @@ impl EngineBackend {
 impl Drop for EngineBackend {
     /// Stops any running scan and releases the data folder.
     fn drop(&mut self) {
-        for job in &locked(&self.shared.jobs).list {
+        for job in &mut locked(&self.shared.jobs).list {
+            job.cancelled = true;
             job.stop.store(true, Ordering::Relaxed);
         }
         self.queue = None;
@@ -153,111 +223,141 @@ impl Drop for EngineBackend {
     }
 }
 
-fn work(mut store: Store, config: &Config, shared: &Shared, waiting: &mpsc::Receiver<u64>) {
-    for id in waiting {
-        let next = {
-            let jobs = locked(&shared.jobs);
-            jobs.list
-                .iter()
-                .find(|j| j.info.id == id && j.info.state == ScanState::Queued)
-                .map(|j| (j.info.paths.clone(), j.stop.clone()))
-        };
-        // Cancelled while queued, or the server is shutting down.
-        let Some((paths, stop)) = next else { continue };
-        if stop.load(Ordering::Relaxed) {
+/// What the scan thread should do with the scan it holds.
+enum Next {
+    /// Run it (or continue it).
+    Run(Vec<String>, Arc<AtomicBool>),
+    /// Paused: hold on to it.
+    Wait,
+    /// Finished, cancelled or forgotten.
+    Drop,
+}
+
+fn next(shared: &Shared, id: u64) -> Next {
+    let jobs = locked(&shared.jobs);
+    match jobs.list.iter().find(|j| j.info.id == id) {
+        Some(job) if job.cancelled || job.info.state.is_finished() => Next::Drop,
+        Some(job) if job.paused => Next::Wait,
+        Some(job) => {
+            job.stop.store(false, Ordering::Relaxed);
+            Next::Run(job.info.paths.clone(), job.stop.clone())
+        }
+        None => Next::Drop,
+    }
+}
+
+fn write(store: &mut Store, facts: Vec<Fact>, reply: Option<Written>) {
+    let result = store.record(facts).map_err(|e| e.to_string());
+    if let Err(e) = &result {
+        eprintln!("glorfindel-server: could not write the ledger: {e}");
+    }
+    if let Some(reply) = reply {
+        // The caller may have given up waiting.
+        let _ = reply.send(result);
+    }
+}
+
+fn work(mut store: Store, config: &Config, shared: &Shared, inbox: &mpsc::Receiver<Msg>) {
+    // Scans that arrived while another one was held.
+    let mut later = VecDeque::new();
+    loop {
+        if let Some(id) = later.pop_front() {
+            hold(&mut store, config, shared, id, inbox, &mut later);
             continue;
         }
+        match inbox.recv() {
+            Ok(Msg::Scan(id)) => later.push_back(id),
+            Ok(Msg::Write(facts, reply)) => write(&mut store, facts, reply),
+            Err(mpsc::RecvError) => break,
+        }
+    }
+}
+
+/// Files under the scanned folders that a source already calls bad.
+fn detected_under(store: &Store, roots: &[String]) -> glorfindel_core::Result<Vec<FileRecord>> {
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| tidy(Path::new(r)).unwrap_or_else(|_| PathBuf::from(r)))
+        .collect();
+    let mut found = store.index.detections(quarantine::MAX_FLAGGED)?;
+    found.retain(|f| {
+        let path = decode(&f.path);
+        roots.iter().any(|root| path.starts_with(root))
+    });
+    files::wire_all(&store.index, store.node(), found)
+}
+
+/// Keeps one scan until it ends, across any number of pauses.
+fn hold(
+    store: &mut Store,
+    config: &Config,
+    shared: &Shared,
+    id: u64,
+    inbox: &mpsc::Receiver<Msg>,
+    later: &mut VecDeque<u64>,
+) {
+    // Totals from the runs before the latest pause.
+    let (mut seen, mut hashed) = (0, 0);
+    loop {
+        let (paths, stop) = match next(shared, id) {
+            Next::Run(paths, stop) => (paths, stop),
+            Next::Wait => {
+                match inbox.recv_timeout(Duration::from_millis(20)) {
+                    Ok(Msg::Scan(other)) => later.push_back(other),
+                    Ok(Msg::Write(facts, reply)) => write(store, facts, reply),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // Shutting down: the scan stays queued on disk.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
+            Next::Drop => return,
+        };
         shared.update(id, |s| s.state = ScanState::Running);
         let options = scan::Options {
             roots: paths.iter().map(PathBuf::from).collect(),
             ..scan::Options::default()
         };
-        let result = scan::run(&mut store, config, &options, &stop, &mut |p| {
+        let mut last = (0, 0);
+        let result = scan::run(store, config, &options, &stop, &mut |p| {
+            last = (p.files(), p.hashed);
             shared.update(id, |s| {
-                s.files_seen = p.files();
-                s.files_hashed = p.hashed;
+                s.files_seen = seen + p.files();
+                s.files_hashed = hashed + p.hashed;
             });
         });
-        let state = match result {
+        seen += last.0;
+        hashed += last.1;
+        let detected = detected_under(store, &paths).unwrap_or_else(|e| {
+            eprintln!("glorfindel-server: could not list detections: {e}");
+            Vec::new()
+        });
+        let mut jobs = locked(&shared.jobs);
+        let Some(job) = jobs.list.iter_mut().find(|j| j.info.id == id) else {
+            return;
+        };
+        job.info.state = match result {
             Ok(p) if p.finished => ScanState::Completed,
-            Ok(_) => ScanState::Cancelled,
+            Ok(_) if job.cancelled => ScanState::Cancelled,
+            Ok(_) if job.paused => ScanState::Paused,
+            // Resumed before the engine had even stopped.
+            Ok(_) => ScanState::Queued,
             Err(e) => {
                 eprintln!("glorfindel-server: scan {id} failed: {e}");
                 ScanState::Failed
             }
         };
-        shared.update(id, |s| {
-            s.state = state;
-            s.finished_at = Some(now());
+        if job.info.state.is_finished() {
+            job.info.finished_at = Some(now());
+            job.info.flagged = (!detected.is_empty()).then_some(detected.len() as u64);
+            for file in detected {
+                let _ = shared.events.send(Event::Detection { scan_id: id, file });
+            }
+        }
+        let _ = shared.events.send(Event::Scan {
+            scan: job.info.clone(),
         });
     }
-}
-
-/// How the engine's opinions read on the wire. No opinion ever becomes "good".
-fn verdict(states: impl IntoIterator<Item = State>, on_record: bool) -> Verdict {
-    match worst(states) {
-        Some(State::Malicious) => Verdict::KnownBad,
-        Some(State::Suspicious) => Verdict::Suspicious,
-        Some(State::Known) => Verdict::KnownSoftware,
-        Some(State::NoDetections) => Verdict::NoDetections,
-        Some(State::NotFound) | None if on_record => Verdict::SeenBefore,
-        Some(State::NotFound) | None => Verdict::Unknown,
-    }
-}
-
-fn states(index: &Index, sha256: &str) -> glorfindel_core::Result<Vec<State>> {
-    Ok(index
-        .opinions(sha256)?
-        .into_iter()
-        .map(|o| o.state)
-        .collect())
-}
-
-fn wire(index: &Index, node: &str, record: Record) -> glorfindel_core::Result<FileRecord> {
-    let path = decode(&record.path).to_string_lossy().into_owned();
-    let Some(content) = record.content else {
-        return Ok(FileRecord {
-            path,
-            sha256: None,
-            sha1: None,
-            md5: None,
-            ssdeep: None,
-            mime: None,
-            verdict: Verdict::Unknown,
-            sources: Vec::new(),
-            node: node.to_owned(),
-        });
-    };
-    let opinions = index.opinions(&content.digests.sha256)?;
-    let sources = opinions
-        .iter()
-        .map(|o| SourceOpinion {
-            source: o.source.clone(),
-            verdict: verdict([o.state], true),
-            detail: o.detail.clone(),
-        })
-        .collect();
-    let verdict = verdict(opinions.iter().map(|o| o.state), true);
-    let digests = content.digests;
-    Ok(FileRecord {
-        path,
-        sha256: Some(digests.sha256),
-        sha1: Some(digests.sha1),
-        md5: Some(digests.md5),
-        ssdeep: digests.ssdeep,
-        mime: Some(content.mime),
-        verdict,
-        sources,
-        node: node.to_owned(),
-    })
-}
-
-fn wire_all(
-    index: &Index,
-    node: &str,
-    records: Vec<Record>,
-) -> glorfindel_core::Result<Vec<FileRecord>> {
-    records.into_iter().map(|r| wire(index, node, r)).collect()
 }
 
 #[async_trait]
@@ -289,18 +389,20 @@ impl Backend for EngineBackend {
             paths: request.paths,
             files_seen: 0,
             files_hashed: 0,
-            flagged: 0,
+            flagged: None,
             started_at: now(),
             finished_at: None,
         };
         jobs.list.push(Job {
             info: scan.clone(),
             stop: Arc::default(),
+            paused: false,
+            cancelled: false,
         });
         let _ = self.shared.events.send(Event::Scan { scan: scan.clone() });
         self.queue
             .as_ref()
-            .and_then(|q| q.send(scan.id).ok())
+            .and_then(|q| q.send(Msg::Scan(scan.id)).ok())
             .ok_or_else(|| BackendError::Internal("the scan thread has stopped".into()))?;
         Ok(scan)
     }
@@ -325,8 +427,9 @@ impl Backend for EngineBackend {
         if job.info.state.is_finished() {
             return Err(BackendError::Conflict("scan already finished".into()));
         }
+        job.cancelled = true;
         job.stop.store(true, Ordering::Relaxed);
-        if job.info.state == ScanState::Queued {
+        if matches!(job.info.state, ScanState::Queued | ScanState::Paused) {
             job.info.state = ScanState::Cancelled;
             job.info.finished_at = Some(now());
             let _ = self.shared.events.send(Event::Scan {
@@ -354,7 +457,7 @@ impl Backend for EngineBackend {
             found.truncate(start + limit);
             let found = found.split_off(start.min(found.len()));
             Ok(SearchPage {
-                items: wire_all(index, &node, found)?,
+                items: files::wire_all(index, &node, found)?,
                 next_cursor: more.then(|| (start + limit).to_string()),
             })
         })
@@ -376,11 +479,11 @@ impl Backend for EngineBackend {
             }
             let mut found = Vec::new();
             for sha256 in &shas {
-                found.extend(states(index, sha256)?);
+                found.extend(index.opinions(sha256)?.into_iter().map(|o| o.state));
             }
             Ok(HashReport {
-                verdict: verdict(found, !records.is_empty()),
-                files: wire_all(index, &node, records)?,
+                verdict: files::verdict(found, !records.is_empty()),
+                files: files::wire_all(index, &node, records)?,
                 hash,
             })
         })
@@ -398,12 +501,58 @@ impl Backend for EngineBackend {
         }])
     }
 
-    /// The index cannot list files by verdict yet, so this says so rather
-    /// than answering with an empty list that would read as "nothing found".
-    async fn detections(&self, _limit: u32) -> Result<Vec<FileRecord>, BackendError> {
-        Err(BackendError::Unavailable(
-            "listing detections is not supported yet".into(),
-        ))
+    async fn pause_scan(&self, id: u64) -> Result<ScanInfo, BackendError> {
+        self.set_paused(id, true)
+    }
+
+    async fn resume_scan(&self, id: u64) -> Result<ScanInfo, BackendError> {
+        self.set_paused(id, false)
+    }
+
+    async fn detections(&self, limit: u32) -> Result<Vec<FileRecord>, BackendError> {
+        let node = self.node.clone();
+        self.read(move |index| files::wire_all(index, &node, index.detections(limit as usize)?))
+            .await
+    }
+
+    async fn quarantine_items(&self) -> Result<Vec<QuarantineItem>, BackendError> {
+        // Bring newly detected files into the list first.
+        let found = self
+            .read(|index| files::findings(index, index.detections(quarantine::MAX_FLAGGED)?))
+            .await?;
+        let ledger = self.writer()?;
+        self.in_quarantine(move |q| q.list(&found, &ledger)).await
+    }
+
+    async fn tick_item(&self, id: i64, on: bool) -> Result<QuarantineItem, BackendError> {
+        self.in_quarantine(move |q| q.tick(id, on)).await
+    }
+
+    /// Refused while a scan is running: every step must reach the ledger
+    /// before a file moves, and the running scan holds it. Pause first.
+    async fn apply(&self, request: ApplyRequest) -> Result<Vec<ApplyResult>, BackendError> {
+        // Checked here too, so no caller of the library can skip it.
+        request.validate().map_err(BackendError::Invalid)?;
+        let running = locked(&self.shared.jobs)
+            .list
+            .iter()
+            .any(|j| j.info.state == ScanState::Running);
+        if running {
+            return Err(BackendError::Conflict(
+                "pause or finish the running scan first".into(),
+            ));
+        }
+        let ledger = self.writer()?;
+        self.in_quarantine(move |q| q.apply(&request, &ledger))
+            .await
+    }
+
+    async fn checklist(&self) -> Result<Vec<String>, BackendError> {
+        self.in_quarantine(|q| q.checklist()).await
+    }
+
+    async fn tick_checklist(&self, id: String, on: bool) -> Result<Vec<String>, BackendError> {
+        self.in_quarantine(move |q| q.tick_checklist(&id, on)).await
     }
 
     async fn quotas(&self) -> Result<Vec<Quota>, BackendError> {
@@ -423,30 +572,5 @@ impl Backend for EngineBackend {
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_opinion_ever_reads_as_safe() {
-        use State::*;
-        let cases = [
-            (vec![], false, Verdict::Unknown),
-            (vec![], true, Verdict::SeenBefore),
-            (vec![NotFound], false, Verdict::Unknown),
-            (vec![NotFound], true, Verdict::SeenBefore),
-            (vec![Known], true, Verdict::KnownSoftware),
-            (vec![NoDetections], true, Verdict::NoDetections),
-            (vec![Known, Suspicious], true, Verdict::Suspicious),
-            (vec![Known, Malicious], false, Verdict::KnownBad),
-        ];
-        for (states, on_record, expected) in cases {
-            let got = verdict(states.clone(), on_record);
-            assert_eq!(got, expected, "{states:?} {on_record}");
-            assert!(!got.is_safe());
-        }
     }
 }

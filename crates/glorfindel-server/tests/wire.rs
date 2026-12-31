@@ -227,6 +227,143 @@ async fn the_socket_api_drives_the_real_engine() {
     }
     assert!(replies[0].contains(r#""api_version":1"#));
     assert!(replies[1].contains(r#""state":"queued""#));
-    assert!(replies[2].contains(r#""code":"unavailable""#));
+    assert!(replies[2].contains(r#""result":[]"#));
     assert!(replies[3].contains(r#""role":"leader""#));
+}
+
+#[tokio::test]
+async fn detected_files_move_only_after_a_confirmed_request() {
+    use glorfindel_api::{ApplyRequest, QuarantineAction};
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let sample = files.path().join("sample.bin");
+    std::fs::write(&sample, "hello").unwrap();
+    {
+        let mut store = Store::open(data.path()).unwrap();
+        store
+            .record(vec![Fact::Verdict(Opinion {
+                sha256: SHA256.into(),
+                source: "virustotal".into(),
+                state: State::Malicious,
+                detail: "40 of 70 engines Test.Harmless".into(),
+                license: "test".into(),
+                checked: 1,
+            })])
+            .unwrap();
+    }
+    let engine = EngineBackend::open(data.path(), quiet()).unwrap();
+    assert!(engine.quarantine_items().await.unwrap().is_empty());
+    let mut events = engine.subscribe();
+    let done = scan(&engine, files.path()).await;
+    assert_eq!(
+        done.flagged,
+        Some(1),
+        "known malware is never reported as 0"
+    );
+    let mut announced = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::Detection { file, .. } = event {
+            announced.push(file.sha256);
+        }
+    }
+    assert_eq!(announced, [Some(SHA256.to_string())]);
+
+    let bad = &engine.detections(10).await.unwrap()[0];
+    assert_eq!((bad.hits, bad.seen), (40, 1));
+    assert_eq!(bad.virus_names, ["Test.Harmless"]);
+    assert!(bad.modified.is_some() && bad.last_seen.is_some());
+
+    let item = engine.quarantine_items().await.unwrap().remove(0);
+    assert_eq!((item.state.as_str(), item.selected), ("flagged", true));
+    assert!(sample.exists(), "a tick alone moves nothing");
+
+    let request = |action, confirm| ApplyRequest {
+        action,
+        ids: vec![item.id],
+        confirm,
+    };
+    let refused = engine
+        .apply(request(QuarantineAction::Quarantine, false))
+        .await;
+    assert!(refused.is_err() && sample.exists());
+
+    // Unticked items stay where they are, even when confirmed.
+    assert!(!engine.tick_item(item.id, false).await.unwrap().selected);
+    let done = engine
+        .apply(request(QuarantineAction::Quarantine, true))
+        .await
+        .unwrap();
+    assert!(done[0].error.is_some() && sample.exists());
+
+    engine.tick_item(item.id, true).await.unwrap();
+    let done = engine
+        .apply(request(QuarantineAction::Quarantine, true))
+        .await
+        .unwrap();
+    assert_eq!(done[0].error, None);
+    assert!(!sample.exists());
+
+    let done = engine
+        .apply(request(QuarantineAction::Restore, true))
+        .await
+        .unwrap();
+    assert_eq!(done[0].error, None);
+    assert_eq!(std::fs::read(&sample).unwrap(), b"hello");
+    assert!(engine.tick_item(9999, true).await.is_err());
+}
+
+#[tokio::test]
+async fn checklist_ticks_survive_a_restart() {
+    let data = tempfile::tempdir().unwrap();
+    {
+        let engine = EngineBackend::open(data.path(), quiet()).unwrap();
+        engine.tick_checklist("patch".into(), true).await.unwrap();
+        engine.tick_checklist("scan".into(), true).await.unwrap();
+        engine.tick_checklist("scan".into(), false).await.unwrap();
+    }
+    let engine = EngineBackend::open(data.path(), quiet()).unwrap();
+    assert_eq!(engine.checklist().await.unwrap(), ["patch"]);
+}
+
+#[tokio::test]
+async fn a_paused_scan_waits_and_then_finishes_every_file() {
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    for i in 0..1500 {
+        std::fs::write(files.path().join(format!("{i}")), "x").unwrap();
+    }
+    let engine = EngineBackend::open(data.path(), quiet()).unwrap();
+    let folder = files.path().to_string_lossy().into_owned();
+    let id = engine
+        .start_scan(ScanRequest::new([folder]))
+        .await
+        .unwrap()
+        .id;
+    engine.pause_scan(id).await.unwrap();
+    assert!(engine.pause_scan(id).await.is_err());
+    let state = |id| {
+        let engine = &engine;
+        async move { engine.get_scan(id).await.unwrap().state }
+    };
+    for _ in 0..500 {
+        if state(id).await == ScanState::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state(id).await, ScanState::Paused);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(state(id).await, ScanState::Paused, "it stays paused");
+
+    engine.resume_scan(id).await.unwrap();
+    for _ in 0..3000 {
+        if state(id).await.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let done = engine.get_scan(id).await.unwrap();
+    assert_eq!(done.state, ScanState::Completed);
+    assert_eq!(done.files_hashed, 1500);
+    assert!(engine.resume_scan(id).await.is_err());
 }

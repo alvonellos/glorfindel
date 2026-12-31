@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::header};
 
 use crate::{
-    ApiError, Event, HashReport, NodeStatus, ScanInfo, ScanRequest, SearchPage, SearchQuery, Token,
-    error::ErrorBody,
+    ApiError, ApplyRequest, ApplyResult, Event, HashReport, NodeStatus, QuarantineItem, ScanInfo,
+    ScanRequest, SearchPage, SearchQuery, Tick, Token, error::ErrorBody,
 };
 
 /// Why a call failed.
@@ -107,6 +107,54 @@ impl Client {
     /// `GET /v1/nodes`.
     pub async fn nodes(&self) -> Result<Vec<NodeStatus>, ClientError> {
         self.send(self.request(Method::GET, "/v1/nodes")).await
+    }
+
+    /// `POST /v1/scans/{id}/pause`.
+    pub async fn pause_scan(&self, id: u64) -> Result<ScanInfo, ClientError> {
+        self.send(self.request(Method::POST, &format!("/v1/scans/{id}/pause")))
+            .await
+    }
+
+    /// `POST /v1/scans/{id}/resume`.
+    pub async fn resume_scan(&self, id: u64) -> Result<ScanInfo, ClientError> {
+        self.send(self.request(Method::POST, &format!("/v1/scans/{id}/resume")))
+            .await
+    }
+
+    /// `GET /v1/quarantine`.
+    pub async fn quarantine_items(&self) -> Result<Vec<QuarantineItem>, ClientError> {
+        self.send(self.request(Method::GET, "/v1/quarantine")).await
+    }
+
+    /// `PUT /v1/quarantine/{id}/selected`. Moves nothing.
+    pub async fn tick_item(&self, id: i64, on: bool) -> Result<QuarantineItem, ClientError> {
+        let path = format!("/v1/quarantine/{id}/selected");
+        self.send(self.request(Method::PUT, &path).json(&Tick { on }))
+            .await
+    }
+
+    /// `POST /v1/quarantine/apply`. Set `confirm` only after a person said yes.
+    pub async fn apply(&self, request: &ApplyRequest) -> Result<Vec<ApplyResult>, ClientError> {
+        self.send(
+            self.request(Method::POST, "/v1/quarantine/apply")
+                .json(request),
+        )
+        .await
+    }
+
+    /// `GET /v1/checklist`.
+    pub async fn checklist(&self) -> Result<Vec<String>, ClientError> {
+        self.send(self.request(Method::GET, "/v1/checklist")).await
+    }
+
+    /// `PUT /v1/checklist/{id}`.
+    pub async fn tick_checklist(&self, id: &str, on: bool) -> Result<Vec<String>, ClientError> {
+        if !crate::valid_checklist_id(id) {
+            return Err(ApiError::bad_request("bad checklist id").into());
+        }
+        let path = format!("/v1/checklist/{id}");
+        self.send(self.request(Method::PUT, &path).json(&Tick { on }))
+            .await
     }
 
     /// `GET /v1/detections`.
