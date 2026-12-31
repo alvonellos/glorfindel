@@ -1,0 +1,37 @@
+# Changelog
+
+Notable changes to Glorfindel. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org). Before 1.0, a new minor version may
+change stored data; the notes will say so.
+
+Each crate has its own changelog where it needs more detail.
+
+## [Unreleased]
+
+The first version, 0.1.0.
+
+### Added
+
+- Scan engine: one read for every hash, urgent files first, continues after an
+  interruption, a Merkle root over the finished result.
+- Ledger: append-only and hash-chained, split into sealed epochs with a Merkle
+  root each, and public timestamps through OpenTimestamps.
+- Search index in SQLite, rebuilt from the ledger at any time.
+- Lookups by hash at VirusTotal, MalwareBazaar, CIRCL hashlookup, NSRL and ClamAV,
+  with rate limits, a request log and keys in the system's credential store.
+- Checks of browsers, startup items, scheduled tasks, firewall, DNS, remote access
+  tools and the power plan.
+- Quarantine with confirmation and restore, and database export.
+- `glorfindel remediate`: list, tick, quarantine, restore, purge and recover flagged
+  files. Without `--yes` it only shows what it would do. A copy of the program named
+  `aragorn` starts in this mode.
+- End-to-end tests with fake services on Windows, Linux and Mac, a weekly full drive
+  scan, and a detection test for virtual machines (`docs/testing/vm-detection.md`).
+- Pairing of several computers, with one elected server.
+- Local API, terminal interface and command line.
+
+### Security
+
+- A damaged ledger is never shortened to make it readable.
+- Answers from outside sources expire and are asked again.
