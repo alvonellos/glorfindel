@@ -120,8 +120,33 @@ fn connector(extra: Option<Vec<u8>>) -> Result<RustlsConnector, Error> {
     Ok(RustlsConnector::from(Arc::new(config)))
 }
 
+/// 2026-12-31, Claude: FTP can neither create a file only if it is new nor rename
+/// without replacing, but it refuses to create a folder twice. So a folder marks a
+/// running export, and only its owner touches the `.partial` files.
 pub(crate) fn publish(target: &FtpTarget, files: &[Upload<'_>]) -> Result<(), Error> {
     let mut ftp = target.connect()?;
+    let lock = crate::lock_name(files);
+    ftp.mkdir(&lock).map_err(|why| Error::Reserved {
+        lock: lock.clone(),
+        why: why.to_string(),
+    })?;
+    let result = publish_reserved(target, &mut ftp, files);
+    if ftp.rmdir(&lock).is_err() {
+        // A broken transfer can leave the control channel out of step.
+        if let Ok(mut fresh) = target.connect() {
+            let _ = fresh.rmdir(&lock);
+        }
+    }
+    // The outcome is settled; a failed goodbye changes nothing.
+    let _ = ftp.quit();
+    result
+}
+
+fn publish_reserved(
+    target: &FtpTarget,
+    ftp: &mut RustlsFtpStream,
+    files: &[Upload<'_>],
+) -> Result<(), Error> {
     let existing = ftp.nlst(None)?;
     for f in files {
         // Some servers list full paths, so compare the last component.
@@ -155,7 +180,5 @@ pub(crate) fn publish(target: &FtpTarget, files: &[Upload<'_>]) -> Result<(), Er
         }
         result?;
     }
-    // Everything is published and verified; a failed goodbye changes nothing.
-    let _ = ftp.quit();
     Ok(())
 }

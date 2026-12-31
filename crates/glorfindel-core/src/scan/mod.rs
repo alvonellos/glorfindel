@@ -158,7 +158,10 @@ fn begin(
     progress: &mut Progress,
 ) -> Result<String> {
     let encoded: Vec<String> = roots.iter().map(|root| encode(root)).collect();
-    let scope = serde_json::to_string(&(&encoded, options.full))?;
+    // With other exclusions the old queue may hold files that are now off limits,
+    // so it is a different scan. Unchanged files are quick to pass again.
+    let exclude: Vec<String> = rules.exclude.iter().map(|folder| encode(folder)).collect();
+    let scope = serde_json::to_string(&(&encoded, options.full, exclude))?;
     let unfinished = store.queue.unfinished()?;
     let scan = match unfinished {
         Some(old) if old.scope == scope && !options.restart => {
@@ -239,7 +242,10 @@ impl Unsaved {
                 self.found.extend(items);
             }
             Outcome::ClosedFolder => progress.closed_folders += 1,
-            Outcome::Unchanged => progress.unchanged += 1,
+            Outcome::Unchanged(event) => {
+                progress.unchanged += 1;
+                self.events.extend(event.map(|event| *event));
+            }
             Outcome::Vanished { known } => {
                 if known {
                     progress.gone += 1;

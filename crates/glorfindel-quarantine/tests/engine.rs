@@ -724,3 +724,22 @@ fn recover_keeps_the_copy_when_something_else_took_its_place() {
     assert!(sealed.exists());
     assert_eq!(lab.state(id), State::Quarantined);
 }
+
+/// 2026-12-31, Claude: from the code review of pull request 4.
+#[test]
+fn a_read_only_file_comes_back_read_only() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    engine.quarantine(id, &yes(id)).unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    let mut perms = fs::metadata(&p).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&p, perms).unwrap();
+    lab.store.set_selected(id, true).unwrap();
+    // Moving it renames it within its folder first, which used to fail on Windows.
+    engine.quarantine(id, &yes(id)).unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), b"x");
+    assert_eq!(fs::read_dir(lab.root().join("vault")).unwrap().count(), 0);
+}
