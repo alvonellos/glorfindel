@@ -3,7 +3,7 @@
 //! | Method | Path | Answer |
 //! |---|---|---|
 //! | GET | `/v1/health` | `{"status":"ok","api_version":1}` (no token) |
-//! | POST | `/v1/scans` | 201 [`ScanInfo`](crate::ScanInfo) |
+//! | POST | `/v1/scans` | 201 [`ScanInfo`] |
 //! | GET | `/v1/scans` | `[ScanInfo]` |
 //! | GET | `/v1/scans/{id}` | `ScanInfo` |
 //! | POST | `/v1/scans/{id}/cancel` | `ScanInfo` |
@@ -12,12 +12,12 @@
 //! | PUT | `/v1/quarantine/{id}/selected` `{"on":true}` | `QuarantineItem` |
 //! | POST | `/v1/quarantine/apply` `{"action","ids","confirm":true}` | `[ApplyResult]` |
 //! | GET, PUT | `/v1/checklist`, `/v1/checklist/{id}` `{"on":true}` | ticked ids |
-//! | GET | `/v1/search?q=&limit=&cursor=` | [`SearchPage`](crate::SearchPage) |
-//! | GET | `/v1/hashes/{hex}` | [`HashReport`](crate::HashReport) |
+//! | GET | `/v1/search?q=&limit=&cursor=` | [`SearchPage`] |
+//! | GET | `/v1/hashes/{hex}` | [`HashReport`] |
 //! | GET | `/v1/nodes` | `[NodeStatus]` |
 //! | GET | `/v1/detections` | `[FileRecord]`, at most 500 |
 //! | GET | `/v1/quotas` | `[Quota]` |
-//! | GET | `/v1/events` | WebSocket of [`Event`](crate::Event) JSON |
+//! | GET | `/v1/events` | WebSocket of [`Event`] JSON |
 //!
 //! Every request needs a loopback `Host` and no `Origin` header; all but
 //! health need `Authorization: Bearer <token>`.
