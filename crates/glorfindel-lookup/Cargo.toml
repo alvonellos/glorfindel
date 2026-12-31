@@ -1,0 +1,37 @@
+[package]
+name = "glorfindel-lookup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hash-only malware reputation lookups (VirusTotal, MalwareBazaar, CIRCL, NSRL, ClamAV)"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["keyring", "nsrl"]
+keyring = ["dep:keyring"]
+nsrl = ["dep:rusqlite"]
+
+[dependencies]
+glorfindel-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+rpassword = "7"
+rusqlite = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"], optional = true }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"], optional = true }
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3", features = ["linux-native-async-persistent", "async-io", "crypto-rust"], optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -9,6 +9,9 @@
 
 mod anchor;
 
+mod check;
+
+use check::KeyedSource;
 use clap::{Parser, Subcommand};
 use glorfindel_core::config::Config;
 use glorfindel_core::index::{ContentRecord, FileRecord};
@@ -22,7 +25,8 @@ use std::sync::atomic::AtomicBool;
 
 /// Hash the files on this computer into a tamper-evident ledger.
 ///
-/// Glorfindel only reads files. It never changes, uploads or deletes them.
+/// Glorfindel only reads your files. It never changes, uploads or deletes them.
+/// `check` sends hashes of programs and scripts to the sources you enable.
 #[derive(Debug, Parser)]
 #[command(name = "glorfindel", version)]
 pub struct Args {
@@ -83,6 +87,17 @@ pub enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Ask outside sources about the hashes of programs and scripts waiting.
+    Check {
+        /// Look up at most this many.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Save an API key in this computer's credential store.
+    SetKey {
+        /// Which source the key is for.
+        source: KeyedSource,
+    },
     /// Check every record in the ledger.
     Verify,
     /// Get a public timestamp for every finished part of the ledger.
@@ -131,6 +146,12 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
     let settings = folder.join("glorfindel.toml");
     let done = match args.command {
         Command::Config { write } => show_config(&settings, write, out),
+        Command::SetKey { source } => return check::set_key(source),
+        Command::Check { limit } => {
+            let store = opened(Store::open(&folder), log)?;
+            let keys = glorfindel_lookup::secrets::OsStore;
+            check::check(store, &folder, limit, &keys, out)?
+        }
         Command::Verify => {
             let store = opened(open_checked(&folder), log)?;
             let head = store.head();
