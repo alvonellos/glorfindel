@@ -7,35 +7,49 @@ use std::path::Path;
 use crate::snapshot::digest;
 use crate::{Error, Upload};
 
+/// 2026-12-31, Claude: the `.partial` files double as a reservation of the names.
+/// All are created first, and only then are the final names checked, so of two
+/// exporters one fails to reserve or sees the other's finished file. A rename that
+/// refuses to replace would be simpler, but many shares do not offer one.
 pub(crate) fn publish(dir: &Path, files: &[Upload<'_>]) -> Result<(), Error> {
-    for f in files {
-        if dir.join(f.name).try_exists()? {
-            return Err(Error::Exists(f.name.to_string()));
+    let partial = |f: &Upload<'_>| dir.join(format!("{}.partial", f.name));
+    let mut held = Vec::new();
+    let result = (|| {
+        for f in files {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(partial(f))?;
+            held.push((f, file));
         }
-    }
-    for f in files {
-        let partial = dir.join(format!("{}.partial", f.name));
-        // `create_new`: two computers exporting at once cannot share a file.
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)?;
-        let result = (|| {
-            io::copy(&mut File::open(f.local)?, &mut out)?;
+        for f in files {
+            if dir.join(f.name).try_exists()? {
+                return Err(Error::Exists(f.name.to_string()));
+            }
+        }
+        for (f, out) in &mut held {
+            io::copy(&mut File::open(f.local)?, out)?;
             out.sync_all()?;
-            if digest(&mut File::open(&partial)?)? != digest(&mut File::open(f.local)?)? {
+            if digest(&mut File::open(partial(f))?)? != digest(&mut File::open(f.local)?)? {
                 return Err(Error::Mismatch(f.name.to_string()));
             }
-            Ok(())
-        })();
-        drop(out);
-        let result = result.and_then(|()| Ok(fs::rename(&partial, dir.join(f.name))?));
-        if result.is_err() {
-            let _ = fs::remove_file(&partial);
         }
-        result?;
+        Ok(())
+    })();
+    // Closed first: Windows does not rename or delete an open file.
+    let mut names: Vec<_> = held.into_iter().map(|(f, _)| f).collect();
+    let result = result.and_then(|()| {
+        while let Some(f) = names.first() {
+            fs::rename(partial(f), dir.join(f.name))?;
+            // No longer ours to clean up.
+            names.remove(0);
+        }
+        Ok(())
+    });
+    for f in names {
+        let _ = fs::remove_file(partial(f));
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -79,6 +93,21 @@ mod tests {
         fs::write(dir.path().join("a.partial"), b"other").unwrap();
         assert!(publish(dir.path(), &files).is_err());
         assert_eq!(fs::read(dir.path().join("a.partial")).unwrap(), b"other");
+    }
+
+    /// 2026-12-31, Claude: from the code review of pull request 4.
+    #[test]
+    fn a_running_export_of_the_second_file_stops_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::write(&src, b"new").unwrap();
+        let share = tempfile::tempdir().unwrap();
+        fs::write(share.path().join("b.partial"), b"theirs").unwrap();
+        let files = ["a", "b"].map(|name| Upload { local: &src, name });
+        assert!(publish(share.path(), &files).is_err());
+        assert!(!share.path().join("a").exists(), "nothing half published");
+        assert!(!share.path().join("a.partial").exists());
+        assert_eq!(fs::read(share.path().join("b.partial")).unwrap(), b"theirs");
     }
 
     #[test]

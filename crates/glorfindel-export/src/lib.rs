@@ -63,12 +63,28 @@ pub enum Error {
     /// The export name is already taken at the destination.
     #[error("{0} already exists at the destination")]
     Exists(String),
+    /// The export could not be reserved, usually because another one is running.
+    #[error(
+        "could not reserve the export: {why}. If no other export is running, \
+         delete the folder {lock} at the destination"
+    )]
+    Reserved {
+        /// The folder that marks a running export.
+        lock: String,
+        /// What the server said.
+        why: String,
+    },
     /// What arrived differs from what was sent.
     #[error("uploaded copy of {0} does not match, so it was not published")]
     Mismatch(String),
     /// A name, host, user or folder with characters that are not allowed.
     #[error("invalid {0}")]
     Invalid(&'static str),
+}
+
+/// The folder that marks a running export of `files` on a server.
+fn lock_name(files: &[Upload<'_>]) -> String {
+    format!("{}.lock", files.first().map_or("export", |f| f.name))
 }
 
 /// Where to publish.

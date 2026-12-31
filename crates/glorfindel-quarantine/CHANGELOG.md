@@ -8,3 +8,5 @@
 - Fixed: a "good" verdict unticked files already judged bad.
 - Fixed: restore created folders before its protection check, and a left-over
   vault copy could block quarantine. Recovery only touches names it wrote.
+- Fixed: read-only files could not be moved on Windows.
+- A repair is recorded before it starts, and is tried again if it was cut short.
