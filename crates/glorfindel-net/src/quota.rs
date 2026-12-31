@@ -95,9 +95,14 @@ impl QuotaLog {
                 .and_then(|i| times.get(i))
                 .map_or(0, |t| (t + span).saturating_sub(now_ms))
         };
+        // The margin counts here too: the previous call may have started late,
+        // and this one can start at once.
         let spacing = times
             .first()
-            .map_or(0, |t| (t + limits.min_spacing_ms).saturating_sub(now_ms));
+            .filter(|_| limits.min_spacing_ms > 0)
+            .map_or(0, |t| {
+                (t + limits.min_spacing_ms + MARGIN).saturating_sub(now_ms)
+            });
         window(limits.per_minute, MINUTE + MARGIN)
             .max(window(limits.per_day, DAY + MARGIN))
             .max(spacing)
