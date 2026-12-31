@@ -1,0 +1,146 @@
+# Builds, signs and publishes a version. Started by hand from main, after the
+# version in Cargo.toml and CHANGELOG.md were raised in a pull request.
+# Added 2026-12-31 (Claude; asked for by alvonellos).
+#
+# Signing for Windows and macOS switches itself on once the certificates' names
+# are set as repository variables (see docs/RELEASING.md). Until then the notes
+# say plainly that the files are unsigned. Every file always gets a checksum and
+# a GitHub attestation of which commit it was built from.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  check:
+    name: Version and changelog
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: version
+        run: python3 scripts/release_notes.py --check >> "$GITHUB_OUTPUT"
+      - name: This version was not released before
+        run: test -z "$(git tag --list "v$VERSION")"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      NAME: glorfindel-${{ needs.check.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      # No cache here, so that nothing left by another run ends up in a release.
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p glorfindel -p glorfindel-server -p glorfindel-tui
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir "$NAME"
+          for program in glorfindel glorfindel-server glorfindel-tui; do
+            for file in "target/${{ matrix.target }}/release/$program"{,.exe}; do
+              if [ -f "$file" ]; then cp "$file" "$NAME/"; fi
+            done
+          done
+          cp README.md LICENSE CHANGELOG.md "$NAME/"
+          ls -l "$NAME"
+      - name: Sign in to Azure
+        if: runner.os == 'Windows' && vars.AZURE_SIGNING_ACCOUNT != ''
+        uses: azure/login@d15488eb7f3005571fa6967c48811bf2fe576819 # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign for Windows
+        if: runner.os == 'Windows' && vars.AZURE_SIGNING_ACCOUNT != ''
+        uses: azure/artifact-signing-action@208f8af4bf26cf2af8597424e3cb5582801523ba # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ env.NAME }}
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign for macOS
+        if: runner.os == 'macOS' && vars.APPLE_SIGNING_IDENTITY != ''
+        run: scripts/sign-macos.sh "$NAME"
+        env:
+          IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      - name: Pack
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$NAME.zip" "$NAME"; else tar czf "$NAME.tar.gz" "$NAME"; fi
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ env.NAME }}.zip
+            ${{ env.NAME }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}.zip
+            ${{ env.NAME }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Create the tag and the release
+        run: |
+          python3 scripts/release_notes.py > notes.md
+          (cd files && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          gh release create "v$VERSION" files/* --target "$GITHUB_SHA" --title "Glorfindel $VERSION" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          WINDOWS_SIGNED: ${{ vars.AZURE_SIGNING_ACCOUNT != '' }}
+          MACOS_SIGNED: ${{ vars.APPLE_SIGNING_IDENTITY != '' }}
