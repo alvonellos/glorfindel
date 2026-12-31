@@ -1,0 +1,38 @@
+{
+  "browser": { "has_seen_welcome_page": true },
+  "homepage": "http://start.hijack.test/?src=bundle",
+  "homepage_is_newtabpage": false,
+  "default_search_provider_data": {
+    "template_url_data": {
+      "short_name": "Search",
+      "url": "https://find.hijack.test/s?q={searchTerms}"
+    }
+  },
+  "session": {
+    "restore_on_startup": 4,
+    "startup_urls": [ "https://www.bing.com/", "http://offers.hijack.test/" ]
+  },
+  "extensions": {
+    "settings": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+        "location": 1,
+        "from_webstore": true,
+        "manifest": {
+          "name": "__MSG_appName__",
+          "version": "3.1.0",
+          "manifest_version": 3,
+          "permissions": [ "storage", "webRequest" ],
+          "host_permissions": [ "<all_urls>" ]
+        }
+      },
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+        "location": 3,
+        "manifest": { "name": "Shopping Helper", "version": "1.0" }
+      },
+      "cccccccccccccccccccccccccccccccc": {
+        "location": 5,
+        "manifest": { "name": "Built in viewer", "version": "1" }
+      }
+    }
+  }
+}
