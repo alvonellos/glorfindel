@@ -367,3 +367,67 @@ async fn a_paused_scan_waits_and_then_finishes_every_file() {
     assert_eq!(done.files_hashed, 1500);
     assert!(engine.resume_scan(id).await.is_err());
 }
+
+/// A path as `glorfindel-quarantine` stores it on this system.
+fn raw(path: &std::path::Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_move_is_repaired_only_when_confirmed() {
+    use glorfindel_api::{ApplyRequest, QuarantineAction};
+    use glorfindel_quarantine::{Finding, Verdict};
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let sample = files.path().canonicalize().unwrap().join("sample.bin");
+    std::fs::write(&sample, "hello").unwrap();
+    // A crash after the move was recorded but before anything moved.
+    let id = {
+        let rows =
+            glorfindel_quarantine::Store::open(&data.path().join("remediation.sqlite")).unwrap();
+        let finding = Finding::new(&sample, SHA256, Verdict::Bad, "test", "planted");
+        let id = rows.flag(&finding).unwrap().unwrap();
+        let sql = rusqlite::Connection::open(data.path().join("remediation.sqlite")).unwrap();
+        let staged = sample.with_file_name(format!(".sample.bin.glorfindel-{id}"));
+        let sealed = data.path().join(format!("vault/{id}-{SHA256}.quarantine"));
+        // The same bytes the store itself keeps for a path.
+        sql.execute(
+            "UPDATE remediation SET state = 'in_progress', staged_raw = ?1, vault_raw = ?2",
+            [raw(&staged), raw(&sealed)],
+        )
+        .unwrap();
+        id
+    };
+    let engine = EngineBackend::open(data.path(), quiet()).unwrap();
+    let state = async || engine.quarantine_items().await.unwrap()[0].state.clone();
+    assert_eq!(state().await, "in_progress", "opening repairs nothing");
+
+    let request = |ids, confirm| ApplyRequest {
+        action: QuarantineAction::Recover,
+        ids,
+        confirm,
+    };
+    assert!(engine.apply(request(vec![id], false)).await.is_err());
+    assert!(engine.apply(request(vec![id + 1], true)).await.is_err());
+    assert_eq!(state().await, "in_progress");
+
+    let done = engine.apply(request(vec![id], true)).await.unwrap();
+    assert_eq!((done[0].id, &done[0].error), (id, &None));
+    assert!(sample.exists());
+
+    // A file that changed or went away is no longer offered as waiting.
+    assert_eq!(state().await, "flagged");
+    std::fs::write(&sample, "something else").unwrap();
+    assert_eq!(state().await, "changed");
+    std::fs::remove_file(&sample).unwrap();
+    assert_eq!(state().await, "gone");
+}

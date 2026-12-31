@@ -140,8 +140,6 @@ impl EngineBackend {
         let (queue, waiting) = mpsc::channel();
         let for_worker = shared.clone();
         let worker = std::thread::spawn(move || work(store, &config, &for_worker, &waiting));
-        // Needs the scan thread, which writes the ledger.
-        quarantine.recover(&queue);
         Ok(Self {
             shared,
             reader: Arc::new(Mutex::new(reader)),
