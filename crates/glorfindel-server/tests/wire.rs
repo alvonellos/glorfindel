@@ -387,6 +387,9 @@ async fn an_interrupted_move_is_repaired_only_when_confirmed() {
     use glorfindel_api::{ApplyRequest, QuarantineAction};
     use glorfindel_quarantine::{Finding, Verdict};
     let data = tempfile::tempdir().unwrap();
+    // The vault is stored under its real path, which on Mac and Windows differs
+    // from the temporary folder's usual name.
+    let vault = data.path().canonicalize().unwrap().join("vault");
     let files = tempfile::tempdir().unwrap();
     let sample = files.path().canonicalize().unwrap().join("sample.bin");
     std::fs::write(&sample, "hello").unwrap();
@@ -398,7 +401,7 @@ async fn an_interrupted_move_is_repaired_only_when_confirmed() {
         let id = rows.flag(&finding).unwrap().unwrap();
         let sql = rusqlite::Connection::open(data.path().join("remediation.sqlite")).unwrap();
         let staged = sample.with_file_name(format!(".sample.bin.glorfindel-{id}"));
-        let sealed = data.path().join(format!("vault/{id}-{SHA256}.quarantine"));
+        let sealed = vault.join(format!("{id}-{SHA256}.quarantine"));
         // The same bytes the store itself keeps for a path.
         sql.execute(
             "UPDATE remediation SET state = 'in_progress', staged_raw = ?1, vault_raw = ?2",

@@ -62,11 +62,21 @@ fn file(f: api::FileRecord) -> FileRecord {
             said.join("; ")
         },
         node: f.node,
-        history: History::default(),
+        history: History {
+            created: f.created,
+            accessed: f.accessed,
+            modified: f.modified,
+            // Zero comes from a server that does not count, not from a real count.
+            seen: (f.seen > 0).then(|| u32::try_from(f.seen).unwrap_or(u32::MAX)),
+            nodes_seen: f.nodes_seen,
+            last_seen: f.last_seen,
+            names: f.virus_names,
+        },
     }
 }
 
-/// The server is on this computer, so file dates can be read directly.
+/// Fill in dates the server does not know. It is on this computer, so they can be
+/// read directly. What it recorded comes first: the file may have changed since.
 /// Reading metadata does not change a file's access time.
 fn dated(mut f: FileRecord) -> FileRecord {
     let secs = |t: std::io::Result<std::time::SystemTime>| {
@@ -75,9 +85,10 @@ fn dated(mut f: FileRecord) -> FileRecord {
             .map(|d| d.as_secs())
     };
     if let Ok(meta) = std::fs::symlink_metadata(&f.path) {
-        f.history.created = secs(meta.created());
-        f.history.accessed = secs(meta.accessed());
-        f.history.modified = secs(meta.modified());
+        let history = &mut f.history;
+        history.created = history.created.or(secs(meta.created()));
+        history.accessed = history.accessed.or(secs(meta.accessed()));
+        history.modified = history.modified.or(secs(meta.modified()));
     }
     f
 }
@@ -87,9 +98,8 @@ fn scan(s: Option<&api::ScanInfo>) -> ScanStatus {
         return Snapshot::default().scan;
     };
     let phase = match s.state {
-        api::ScanState::Queued | api::ScanState::Running | api::ScanState::Paused => {
-            ScanPhase::Running
-        }
+        api::ScanState::Queued | api::ScanState::Running => ScanPhase::Running,
+        api::ScanState::Paused => ScanPhase::Paused,
         api::ScanState::Completed => ScanPhase::Done,
         api::ScanState::Cancelled => ScanPhase::Cancelled,
         api::ScanState::Failed => ScanPhase::Failed,
@@ -97,7 +107,8 @@ fn scan(s: Option<&api::ScanInfo>) -> ScanStatus {
     ScanStatus {
         phase,
         root: s.paths.join(", "),
-        files_done: s.files_hashed,
+        // Seen, not hashed: a file that has not changed is done without hashing.
+        files_done: s.files_seen,
         // While walking, "seen" is not the total yet, so no percentage is shown.
         files_total: (phase == ScanPhase::Done).then_some(s.files_seen),
         current: String::new(),
@@ -174,6 +185,8 @@ struct Shared {
 enum Command {
     Start(String),
     Cancel(u64),
+    Pause(u64),
+    Resume(u64),
     Wake,
 }
 
@@ -242,6 +255,8 @@ fn worker(client: Client, shared: Arc<Mutex<Shared>>, commands: Receiver<Command
                     .await
                     .map(drop),
                 Some(Command::Cancel(id)) => client.cancel_scan(id).await.map(drop),
+                Some(Command::Pause(id)) => client.pause_scan(id).await.map(drop),
+                Some(Command::Resume(id)) => client.resume_scan(id).await.map(drop),
                 Some(Command::Wake) | None => Ok(()),
             };
             done.err()
@@ -393,7 +408,17 @@ impl DataSource for ApiSource {
 
     fn cancel_scan(&mut self) -> Result<(), String> {
         match self.now.scan_id {
-            Some(id) if self.now.scan.phase == ScanPhase::Running => self.send(Command::Cancel(id)),
+            Some(id) if matches!(self.now.scan.phase, ScanPhase::Running | ScanPhase::Paused) => {
+                self.send(Command::Cancel(id))
+            }
+            _ => Err("No scan is running".to_string()),
+        }
+    }
+
+    fn toggle_pause(&mut self) -> Result<bool, String> {
+        match (self.now.scan_id, self.now.scan.phase) {
+            (Some(id), ScanPhase::Running) => self.send(Command::Pause(id)).map(|()| true),
+            (Some(id), ScanPhase::Paused) => self.send(Command::Resume(id)).map(|()| false),
             _ => Err("No scan is running".to_string()),
         }
     }
