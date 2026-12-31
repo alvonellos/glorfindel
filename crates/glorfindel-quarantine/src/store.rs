@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS remediation (
   flagged_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rule (
+  one         INTEGER PRIMARY KEY CHECK (one = 1),
+  tick_from   INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS remediation_file ON remediation (path_raw, sha256);";
 
 const COLUMNS: &str =
@@ -55,10 +59,33 @@ impl Store {
         Self::new(Connection::open_in_memory()?)
     }
 
+    /// The lowest score that ticks a file by itself, or `None` while the rule is
+    /// off, as it is until someone turns it on.
+    pub fn rule(&self) -> Result<Option<u8>, Error> {
+        Ok(self
+            .conn
+            .query_row("SELECT tick_from FROM rule", [], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Set the rule, or turn it off. Ticks that it already made stay.
+    pub fn set_rule(&self, tick_from: Option<u8>) -> Result<(), Error> {
+        match tick_from {
+            Some(score) => self.conn.execute(
+                "INSERT OR REPLACE INTO rule (one, tick_from) VALUES (1, ?1)",
+                [score],
+            )?,
+            None => self.conn.execute("DELETE FROM rule", [])?,
+        };
+        Ok(())
+    }
+
     /// Record a verdict and return the row id if the file is listed.
     ///
     /// * `Bad` ticks the box. A box the user unticked stays unticked, unless a
     ///   `Suspicious` file is judged `Bad` for the first time.
+    /// * `Suspicious` also ticks the box if the file's score reaches the rule's.
+    ///   It does so once: unticking such a file is a decision and holds.
     /// * `Good` and `Unknown` change nothing. One source saying "clean" must not
     ///   be able to hide what another source called bad.
     /// * A file that reappears where one was quarantined or purged gets a new,
@@ -70,11 +97,17 @@ impl Store {
         }
         let (selected, label) = match f.verdict {
             Verdict::Bad => (true, "bad"),
+            // 2026-12-31 Claude (the rule is alvonellos's idea): kept under its own
+            // name, so that a later `Bad` can still be told apart from the rule.
+            Verdict::Suspicious if self.rule_applies(f)? => (true, "rule"),
             Verdict::Suspicious => (false, "suspicious"),
             Verdict::Good | Verdict::Unknown => return Ok(None),
         };
         let raw = encode_path(&f.path);
-        let reason = format!("{label}: {}", f.reason);
+        let reason = match f.score {
+            Some(score) => format!("{label}: {} (score {score})", f.reason),
+            None => format!("{label}: {}", f.reason),
+        };
         // Immediate: two scanners must not both insert a row for one file.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let latest: Option<(i64, String)> = tx
@@ -103,12 +136,17 @@ impl Store {
                 tx.execute(
                     "UPDATE remediation SET
                        selected = CASE
-                         WHEN ?2 AND reason LIKE 'suspicious:%' THEN 1 ELSE selected END,
+                         WHEN ?2 AND reason LIKE 'suspicious:%' THEN 1
+                         WHEN ?6 AND reason LIKE 'rule:%' THEN 1
+                         ELSE selected END,
                        source = ?3,
-                       reason = CASE WHEN reason LIKE 'bad:%' THEN reason ELSE ?4 END,
+                       reason = CASE
+                         WHEN reason LIKE 'bad:%' THEN reason
+                         WHEN reason LIKE 'rule:%' AND NOT ?6 THEN reason
+                         ELSE ?4 END,
                        updated_at = ?5
                      WHERE id = ?1",
-                    params![id, selected, f.source, reason, now()],
+                    params![id, selected, f.source, reason, now(), label == "bad"],
                 )?;
                 id
             }
@@ -136,6 +174,11 @@ impl Store {
         };
         tx.commit()?;
         Ok(Some(id))
+    }
+
+    fn rule_applies(&self, f: &Finding) -> Result<bool, Error> {
+        let rule = self.rule()?;
+        Ok(rule.zip(f.score).is_some_and(|(from, score)| score >= from))
     }
 
     /// Tick or untick the box.
@@ -314,6 +357,82 @@ mod tests {
         assert!(s.get(id).unwrap().selected);
         s.set_selected(id, false).unwrap();
         s.flag(&finding("/x", Verdict::Bad)).unwrap();
+        assert!(!s.get(id).unwrap().selected);
+    }
+
+    fn doubt(score: u8) -> Finding {
+        finding("/x", Verdict::Suspicious).with_score(score)
+    }
+
+    #[test]
+    fn the_rule_is_off_until_someone_sets_it() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.rule().unwrap(), None);
+        let id = s.flag(&doubt(100)).unwrap().unwrap();
+        assert!(!s.get(id).unwrap().selected);
+        assert_eq!(s.get(id).unwrap().reason, "suspicious: why (score 100)");
+        s.set_rule(Some(40)).unwrap();
+        s.set_rule(Some(50)).unwrap();
+        assert_eq!(s.rule().unwrap(), Some(50));
+        s.set_rule(None).unwrap();
+        s.set_rule(None).unwrap();
+        assert_eq!(s.rule().unwrap(), None);
+    }
+
+    #[test]
+    fn the_rule_ticks_from_its_score_upwards() {
+        for (score, ticked) in [(49, false), (50, true), (51, true)] {
+            let s = Store::open_in_memory().unwrap();
+            s.set_rule(Some(50)).unwrap();
+            let id = s.flag(&doubt(score)).unwrap().unwrap();
+            assert_eq!(s.get(id).unwrap().selected, ticked, "{score}");
+        }
+        let s = Store::open_in_memory().unwrap();
+        s.set_rule(Some(1)).unwrap();
+        let id = s.flag(&finding("/x", Verdict::Suspicious)).unwrap();
+        assert!(!s.get(id.unwrap()).unwrap().selected, "no score, no tick");
+        assert!(s.flag(&finding("/y", Verdict::Good)).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_rule_also_reaches_files_already_listed() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.flag(&doubt(60)).unwrap().unwrap();
+        s.set_rule(Some(50)).unwrap();
+        assert_eq!(s.flag(&doubt(60)).unwrap(), Some(id));
+        assert!(s.get(id).unwrap().selected);
+        assert_eq!(s.get(id).unwrap().reason, "rule: why (score 60)");
+    }
+
+    #[test]
+    fn unticking_overrules_the_rule_but_not_a_new_bad_verdict() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_rule(Some(50)).unwrap();
+        let id = s.flag(&doubt(60)).unwrap().unwrap();
+        s.set_selected(id, false).unwrap();
+        // Neither another look nor switching the rule off and on brings it back.
+        s.flag(&doubt(60)).unwrap();
+        s.set_rule(None).unwrap();
+        s.flag(&doubt(60)).unwrap();
+        s.set_rule(Some(10)).unwrap();
+        s.flag(&doubt(99)).unwrap();
+        assert!(!s.get(id).unwrap().selected);
+        // A source now calls it malware, which the person did not know.
+        s.flag(&finding("/x", Verdict::Bad)).unwrap();
+        assert!(s.get(id).unwrap().selected);
+        s.set_selected(id, false).unwrap();
+        s.flag(&finding("/x", Verdict::Bad)).unwrap();
+        s.flag(&doubt(99)).unwrap();
+        assert!(!s.get(id).unwrap().selected);
+    }
+
+    #[test]
+    fn the_rule_leaves_a_restored_file_unticked() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.flag(&doubt(60)).unwrap().unwrap();
+        s.finish(id, State::Restored, None).unwrap();
+        s.set_rule(Some(50)).unwrap();
+        assert_eq!(s.flag(&doubt(60)).unwrap(), Some(id));
         assert!(!s.get(id).unwrap().selected);
     }
 

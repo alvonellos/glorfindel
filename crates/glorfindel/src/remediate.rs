@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use glorfindel_core::Error;
 use glorfindel_core::ledger::Event;
 use glorfindel_core::paths::{decode, display, encode};
+use glorfindel_core::score::score;
 use glorfindel_core::store::Store;
 use glorfindel_core::verdict::State as Opined;
 use glorfindel_quarantine::{
@@ -39,6 +40,20 @@ pub enum Action {
         /// Numbers from the list.
         #[arg(required = true)]
         ids: Vec<i64>,
+    },
+    /// Show or change the rule that ticks suspicious files by their score.
+    ///
+    /// The rule only ticks. Nothing moves until you confirm it. Each source that
+    /// calls a file malware adds 60, each with doubts 25. A program with a
+    /// harmless-looking name adds 20, one that runs or starts by itself 10, and
+    /// a change in the last 30 days 10. Files called malware are always ticked.
+    Rule {
+        /// Tick files with this score or more, from 1 to 100.
+        #[arg(long, value_name = "SCORE", value_parser = clap::value_parser!(u8).range(1..=100))]
+        tick_from: Option<u8>,
+        /// Turn the rule off. Files it ticked stay ticked.
+        #[arg(long, conflicts_with = "tick_from")]
+        off: bool,
     },
     /// Move ticked files to a vault where they cannot run. Can be undone.
     Quarantine(Confirmed),
@@ -179,7 +194,8 @@ fn flag(store: &mut Store, items: &glorfindel_quarantine::Store) -> Result<(), E
         {
             continue;
         }
-        let finding = Finding::new(&path, sha256, verdict, &worst.source, &worst.detail);
+        let finding = Finding::new(&path, sha256, verdict, &worst.source, &worst.detail)
+            .with_score(score(&file, &opinions));
         if let Some(id) = items.flag(&finding).map_err(failed)?
             && matches!(before, None | Some(State::Purged))
         {
@@ -235,6 +251,9 @@ pub fn remediate(
 ) -> Result<io::Result<u8>, Error> {
     let database = folder.join("remediation.sqlite");
     let items = glorfindel_quarantine::Store::open(&database).map_err(failed)?;
+    if let Some(Action::Rule { tick_from, off }) = action {
+        return rule(store, &items, tick_from, off, out);
+    }
     flag(store, &items)?;
     let ledger = Ledger {
         store: RefCell::new(store),
@@ -244,6 +263,8 @@ pub fn remediate(
     let mut lines = Vec::new();
     let code = match action {
         None => list(&items.list().map_err(failed)?, &mut lines),
+        // Dealt with above, before anything is flagged under the old rule.
+        Some(Action::Rule { .. }) => 0,
         Some(Action::Tick { ids }) => tick(&items, &ids, true, &mut lines),
         Some(Action::Untick { ids }) => tick(&items, &ids, false, &mut lines),
         Some(Action::Recover { yes: false }) => {
@@ -280,6 +301,29 @@ pub fn remediate(
         }
     };
     Ok(writeln!(out, "{}", lines.join("\n")).map(|()| code))
+}
+
+/// Show the rule, or change it and note that in the ledger.
+fn rule(
+    store: &mut Store,
+    items: &glorfindel_quarantine::Store,
+    tick_from: Option<u8>,
+    off: bool,
+    out: &mut dyn Write,
+) -> Result<io::Result<u8>, Error> {
+    let say = |rule: Option<u8>| match rule {
+        Some(score) => format!("Suspicious files with a score of {score} or more are ticked."),
+        None => "The rule is off. Suspicious files are listed but not ticked.".into(),
+    };
+    if off || tick_from.is_some() {
+        // The ledger first: a rule must not take effect without a record of it.
+        store.record(vec![Event::Note {
+            text: format!("Removal rule changed: {}", say(tick_from)),
+        }])?;
+        items.set_rule(tick_from).map_err(failed)?;
+    }
+    let now = items.rule().map_err(failed)?;
+    Ok(writeln!(out, "{}\nNothing moves until you confirm it.", say(now)).map(|()| 0))
 }
 
 fn list(items: &[Item], lines: &mut Vec<String>) -> u8 {
@@ -521,6 +565,42 @@ mod tests {
         assert!(pc.file.exists());
         pc.remediate(&["tick", "1"]);
         assert_eq!(pc.remediate(&["quarantine", "1", "--yes"]).0, 0);
+    }
+
+    #[test]
+    fn a_rule_ticks_but_never_moves() {
+        let pc = pc(Opined::Suspicious);
+        assert!(pc.remediate(&["rule"]).1.contains("rule is off"));
+        // One source with doubts and a file made a moment ago: 25 + 10.
+        assert!(pc.remediate(&[]).1.contains("(score 35)"));
+        pc.remediate(&["rule", "--tick-from", "36"]);
+        assert!(pc.remediate(&[]).1.contains("[ ] flagged"));
+
+        let (code, text) = pc.remediate(&["rule", "--tick-from", "35"]);
+        assert!(code == 0 && text.contains("score of 35 or more"), "{text}");
+        let (code, text) = pc.remediate(&[]);
+        assert!(code == 1 && text.contains("[x] flagged"), "{text}");
+        assert!(text.contains("rule: 3 of 70 engines (score 35)"), "{text}");
+        pc.remediate(&["quarantine"]);
+        assert!(pc.file.exists(), "ticking is not confirming");
+
+        assert!(pc.remediate(&["rule", "--off"]).1.contains("rule is off"));
+        assert!(pc.remediate(&["rule"]).1.contains("rule is off"));
+        assert_eq!(pc.remediate(&["quarantine", "1", "--yes"]).0, 0);
+        assert!(!pc.file.exists());
+        assert_eq!(pc.run(&["verify"]).0, 0);
+    }
+
+    #[test]
+    fn a_rule_needs_a_sensible_score() {
+        for words in [
+            &["--tick-from", "0"][..],
+            &["--tick-from", "101"],
+            &["--tick-from", "50", "--off"],
+        ] {
+            let all = [&["glorfindel", "remediate", "rule"], words].concat();
+            assert!(crate::Args::try_parse_from(all).is_err(), "{words:?}");
+        }
     }
 
     #[test]

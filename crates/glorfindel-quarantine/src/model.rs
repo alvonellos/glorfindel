@@ -80,6 +80,8 @@ pub struct Finding {
     pub source: String,
     /// Human readable reason.
     pub reason: String,
+    /// How much speaks against the file, from 0 to 100, for the removal rule.
+    pub score: Option<u8>,
 }
 
 impl Finding {
@@ -97,7 +99,14 @@ impl Finding {
             verdict,
             source: source.into(),
             reason: reason.into(),
+            score: None,
         }
+    }
+
+    /// Add a score, so that a rule can apply to this file.
+    pub fn with_score(mut self, score: u8) -> Self {
+        self.score = Some(score);
+        self
     }
 }
 
