@@ -16,7 +16,7 @@ use crate::ledger::{Entry, Event, Head, SkipReason};
 use crate::merkle;
 use crate::meta::{FileMeta, Millis};
 use crate::priority::{Tier, recency};
-use crate::verdict::Opinion;
+use crate::verdict::{Opinion, State};
 use crate::{filetype, paths};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
@@ -74,6 +74,7 @@ const SCHEMA: &str = "
         checked INTEGER NOT NULL,
         PRIMARY KEY (sha256, source)
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS verdict_state ON verdict (state);
     CREATE TABLE IF NOT EXISTS request (source TEXT NOT NULL, sent INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS request_time ON request (source, sent);
     CREATE TABLE IF NOT EXISTS scan (
@@ -332,6 +333,23 @@ impl Index {
         Ok(found)
     }
 
+    /// Files that some source calls malicious or suspicious, malicious first and
+    /// then most urgent first. One bad opinion is enough, whatever others say.
+    pub fn detections(&self, limit: usize) -> Result<Vec<FileRecord>> {
+        let sql = format!(
+            "SELECT {FILE_COLUMNS} FROM file f JOIN content c ON c.id = f.content
+             WHERE c.sha256 IN (SELECT sha256 FROM verdict WHERE state IN (?1, ?2))
+             ORDER BY EXISTS (SELECT 1 FROM verdict v
+                              WHERE v.sha256 = c.sha256 AND v.state = ?1) DESC,
+                      f.tier, f.recency DESC, f.id LIMIT ?3"
+        );
+        let malicious = serde_json::to_string(&State::Malicious)?;
+        let suspicious = serde_json::to_string(&State::Suspicious)?;
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let rows = statement.query_map(params![malicious, suspicious, limit as i64], file_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// How many requests a source was sent since a moment, for rate limits.
     pub fn requests_since(&self, source: &str, since: Millis) -> Result<u64> {
         Ok(self
@@ -524,7 +542,8 @@ fn apply_one(db: &Connection, entry: &Entry) -> Result<()> {
             db.prepare_cached("INSERT INTO request VALUES (?1, ?2)")?
                 .execute(params![source, entry.time])?;
         }
-        Event::Note { .. } => {}
+        // Quarantine keeps its own database. The ledger is only its history.
+        Event::Remediation { .. } | Event::Note { .. } => {}
     }
     Ok(())
 }

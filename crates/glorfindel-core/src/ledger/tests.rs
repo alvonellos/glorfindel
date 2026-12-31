@@ -315,3 +315,117 @@ fn stored_format_is_stable() {
     let entry: Entry = serde_json::from_str(file).unwrap();
     assert_eq!(serde_json::to_string(&entry).unwrap(), file);
 }
+
+/// Three epochs holding two, one and one records, closed again.
+fn sealed() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = epoch_path(dir.path(), 0);
+    let (mut ledger, _) = open(&path).unwrap();
+    assert_eq!(ledger.seal().unwrap(), None, "nothing to seal yet");
+    ledger.append(vec![note("one"), note("two")]).unwrap();
+    ledger.seal().unwrap().unwrap();
+    ledger.append(vec![note("three")]).unwrap();
+    ledger.seal().unwrap().unwrap();
+    assert_eq!(ledger.seal().unwrap(), None, "the new epoch is empty");
+    ledger.append(vec![note("four")]).unwrap();
+    assert_eq!(ledger.epochs(), 3);
+    assert_eq!(ledger.seals().len(), 2);
+    (dir, path)
+}
+
+fn read_seal(path: &Path) -> Seal {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_seal_describes_its_epoch_and_links_to_the_one_before() {
+    let (dir, path) = sealed();
+    let (ledger, seen) = open(&path).unwrap();
+    assert_eq!(seen, ["one", "two", "three", "four"]);
+    let first = read_seal(&ledger.seals()[0]);
+    let second = read_seal(&ledger.seals()[1]);
+    assert_eq!((first.records, first.records_before), (2, 0));
+    assert_eq!((second.records, second.records_before), (1, 2));
+    assert_eq!(first.previous, Head::genesis().hex());
+    assert_eq!(second.previous, first.head);
+
+    // The root is over the records exactly as they are stored.
+    let bytes = fs::read(epoch_path(dir.path(), 0)).unwrap();
+    let mut reader = &bytes[HEADER..];
+    let mut leaves = Vec::new();
+    while let Ok(Frame::Record(payload, _)) = read_frame(&mut reader) {
+        leaves.push(merkle::leaf(&payload));
+    }
+    assert_eq!(first.merkle_root, hex(&merkle::root_of(&leaves)));
+    let proof = merkle::prove(&leaves, 1).unwrap();
+    assert!(merkle::verify(leaves[1], &proof, merkle::root_of(&leaves)));
+}
+
+#[test]
+fn a_lost_seal_is_made_again_byte_for_byte() {
+    let (dir, path) = sealed();
+    let seal = Seal::path(dir.path(), 0);
+    let before = fs::read(&seal).unwrap();
+    fs::remove_file(&seal).unwrap();
+    // A quick start doesn't read old epochs, so it doesn't notice.
+    let quick = Ledger::open(dir.path(), DEFAULT_EPOCH_BYTES, Check::After(4), |_, _| {
+        Ok(())
+    });
+    assert_eq!(quick.unwrap().seals().len(), 1);
+    assert_eq!(open(&path).unwrap().0.seals().len(), 2);
+    assert_eq!(fs::read(&seal).unwrap(), before);
+}
+
+#[test]
+fn a_changed_or_unreadable_seal_is_noticed() {
+    let (dir, path) = sealed();
+    let seal = Seal::path(dir.path(), 1);
+    let mut changed = read_seal(&seal);
+    changed.records += 1;
+    fs::write(&seal, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(matches!(
+        open(&path),
+        Err(Error::LedgerCorrupt { seq: 2, .. })
+    ));
+    fs::remove_file(&seal).unwrap();
+    fs::create_dir(&seal).unwrap();
+    assert!(matches!(open(&path), Err(Error::Io { .. })));
+}
+
+#[test]
+fn a_crash_between_sealing_and_the_next_epoch_does_no_harm() {
+    let (dir, path) = sealed();
+    // As if the power went out after the second seal was written.
+    fs::remove_file(epoch_path(dir.path(), 2)).unwrap();
+    let (mut ledger, _) = open(&path).unwrap();
+    assert_eq!(ledger.seals().len(), 1, "epoch 1 is not finished yet");
+    ledger.append(vec![note("more")]).unwrap();
+    assert_eq!(ledger.seal().unwrap().unwrap().records, 2);
+    drop(ledger);
+    assert_eq!(open(&path).unwrap().0.seals().len(), 2);
+}
+
+#[test]
+fn a_full_epoch_stays_below_githubs_file_limit() {
+    let largest = DEFAULT_EPOCH_BYTES + 2 * MAX_RECORD as u64;
+    assert!(DEFAULT_EPOCH_BYTES >= 1024 * 1024 && largest < 100_000_000);
+}
+
+#[test]
+fn actions_on_files_are_kept_in_the_history() {
+    let event = Event::Remediation {
+        item: "1".into(),
+        action: "quarantine".into(),
+        path: "/bad".into(),
+        sha256: "00".into(),
+        source: "user".into(),
+        reason: "malicious".into(),
+        detail: "done".into(),
+    };
+    let text = serde_json::to_string(&event).unwrap();
+    assert!(
+        text.starts_with(r#"{"event":"remediation","item":"1""#),
+        "{text}"
+    );
+    assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+}

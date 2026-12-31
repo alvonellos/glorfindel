@@ -277,3 +277,17 @@ fn dates_are_right_across_leap_years() {
 fn there_is_a_default_data_folder() {
     assert!(default_data_dir().unwrap().ends_with("glorfindel"));
 }
+
+#[test]
+fn anchoring_seals_the_ledger_but_needs_a_finished_part() {
+    let s = setup();
+    let nowhere = ["--calendar", "http://127.0.0.1:1"];
+    let (code, text) = s.run(&["anchor", nowhere[0], nowhere[1]]);
+    assert_eq!((code, text.contains("Use --seal")), (1, true), "{text}");
+    s.write("a", "abc");
+    s.scan();
+    let (code, text) = s.run(&["anchor", "--seal", nowhere[0], nowhere[1]]);
+    assert_eq!((code, text.contains("waiting      1")), (1, true), "{text}");
+    assert!(s.data.path().join("ledger/00000000.seal").is_file());
+    assert!(s.run(&["verify"]).1.contains("epochs   2"));
+}

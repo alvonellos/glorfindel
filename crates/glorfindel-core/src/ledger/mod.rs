@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! 00000000.gfl   header, record, record, ...   (sealed)
+//! 00000000.seal  what the finished epoch adds up to
 //! 00000001.gfl   header, record, ...           (growing)
 //!
 //! header   "GLORFLED", version (u32), epoch (u32), records so far (u64),
@@ -31,11 +32,14 @@
 //! between computers, or publish.
 
 mod event;
+mod seal;
 
 pub use event::{Entry, Event, SkipReason};
+pub use seal::Seal;
 
 use crate::error::{Error, Result};
 use crate::hashing::hex;
+use crate::merkle;
 use crate::meta::now;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -129,7 +133,11 @@ pub struct Ledger {
     file: File,
     epoch: u32,
     epoch_bytes: u64,
+    /// Where the chain stood when the current epoch began.
+    start: Head,
     head: Head,
+    /// Merkle tree over the current epoch's records.
+    tree: merkle::Builder,
     end: u64,
     recovered: Option<PathBuf>,
     _lock: File,
@@ -200,10 +208,11 @@ impl Ledger {
                 .truncate(false)
                 .open(&path)
                 .map_err(|e| Error::io(&path, e))?;
-            let (after, end, torn) =
-                check_epoch(&mut file, &path, epoch, head, epoch == last, &mut visit)?;
-            head = after;
+            let start = head;
+            let checked = check_epoch(&mut file, &path, epoch, start, epoch == last, &mut visit)?;
+            head = checked.head;
             if epoch < last {
+                Seal::new(epoch, start, head, checked.tree.root()).save(folder)?;
                 epoch += 1;
                 continue;
             }
@@ -212,12 +221,14 @@ impl Ledger {
                 file,
                 epoch,
                 epoch_bytes,
+                start,
                 head,
-                end,
+                tree: checked.tree,
+                end: checked.end,
                 recovered: None,
                 _lock: lock,
             };
-            if torn {
+            if checked.torn {
                 ledger
                     .set_torn_tail_aside()
                     .map_err(|e| Error::io(&path, e))?;
@@ -241,7 +252,23 @@ impl Ledger {
         Ok(())
     }
 
-    /// Seal the current epoch and start the next.
+    /// Finish the current epoch now, however small it is, and start the next.
+    /// Returns its seal, or `None` if the epoch holds no records.
+    ///
+    /// The seal is written before the next epoch exists. After a crash between
+    /// the two, the epoch is simply sealed again.
+    pub fn seal(&mut self) -> Result<Option<Seal>> {
+        if self.head.count == self.start.count {
+            return Ok(None);
+        }
+        let seal = Seal::new(self.epoch, self.start, self.head, self.tree.root());
+        // A seal without a next epoch was left by a crash and may be out of date.
+        let _ = std::fs::remove_file(Seal::path(&self.folder, self.epoch));
+        seal.save(&self.folder)?;
+        self.next_epoch()?;
+        Ok(Some(seal))
+    }
+
     fn next_epoch(&mut self) -> Result<()> {
         let epoch = self.epoch + 1;
         let path = epoch_path(&self.folder, epoch);
@@ -257,6 +284,8 @@ impl Ledger {
         file.sync_all().map_err(io)?;
         self.file = file;
         self.epoch = epoch;
+        self.start = self.head;
+        self.tree = merkle::Builder::default();
         self.end = HEADER as u64;
         Ok(())
     }
@@ -267,6 +296,7 @@ impl Ledger {
     pub fn append(&mut self, events: Vec<Event>) -> Result<Vec<(Head, Entry)>> {
         let mut bytes = Vec::new();
         let mut stored = Vec::with_capacity(events.len());
+        let mut leaves = Vec::with_capacity(events.len());
         let mut head = self.head;
         let time = now();
         for event in events {
@@ -279,13 +309,14 @@ impl Ledger {
                 ));
             }
             head = head.next(&payload);
+            leaves.push(merkle::leaf(&payload));
             bytes.extend((payload.len() as u32).to_le_bytes());
             bytes.extend(&payload);
             bytes.extend(head.hash);
             stored.push((head, entry));
         }
-        if self.end > HEADER as u64 && self.end >= self.epoch_bytes {
-            self.next_epoch()?;
+        if self.end >= self.epoch_bytes {
+            self.seal()?;
         }
         let written = self
             .file
@@ -298,6 +329,7 @@ impl Ledger {
             let _ = self.file.set_len(self.end);
             return Err(Error::io(&self.folder, e));
         }
+        leaves.into_iter().for_each(|leaf| self.tree.push(leaf));
         self.head = head;
         self.end += bytes.len() as u64;
         Ok(stored)
@@ -311,6 +343,15 @@ impl Ledger {
     /// How many epoch files there are.
     pub fn epochs(&self) -> u32 {
         self.epoch + 1
+    }
+
+    /// The seal files of all finished epochs, oldest first. Seals deleted by
+    /// someone are missing here until the next full check makes them again.
+    pub fn seals(&self) -> Vec<PathBuf> {
+        (0..self.epoch)
+            .map(|epoch| Seal::path(&self.folder, epoch))
+            .filter(|path| path.is_file())
+            .collect()
     }
 
     /// Where a half-written final record was put, if opening found one.
@@ -377,8 +418,18 @@ fn start_of_check(folder: &Path, epochs: u32, check: Check) -> Result<(u32, Head
     Ok((0, Head::genesis()))
 }
 
-/// Check one epoch. Returns the position after it, how many of its bytes are
-/// good, and whether a half-written record follows them.
+/// What checking one epoch found.
+struct Checked {
+    /// The chain's position after the epoch.
+    head: Head,
+    /// How many of the file's bytes are good.
+    end: u64,
+    /// Whether a half-written record follows them.
+    torn: bool,
+    /// Merkle tree over the epoch's records.
+    tree: merkle::Builder,
+}
+
 fn check_epoch(
     file: &mut File,
     path: &Path,
@@ -386,16 +437,22 @@ fn check_epoch(
     mut head: Head,
     last: bool,
     visit: &mut impl FnMut(Head, Entry) -> Result<()>,
-) -> Result<(Head, u64, bool)> {
+) -> Result<Checked> {
     let io = |e| Error::io(path, e);
     let expected = head.header(epoch);
     let mut end = HEADER as u64;
+    let mut tree = merkle::Builder::default();
     let found = read_header(path)?;
     if last && found.len() < HEADER && expected.starts_with(&found) {
         // Either new, or its very first write was cut short.
         file.write_all(&expected).map_err(io)?;
         file.sync_all().map_err(io)?;
-        return Ok((head, end, false));
+        return Ok(Checked {
+            head,
+            end,
+            torn: false,
+            tree,
+        });
     }
     if found != expected {
         let reason = format!("epoch {epoch} does not start where the one before it ended");
@@ -409,15 +466,24 @@ fn check_epoch(
             FrameError::Corrupt(reason) => corrupt(head.count, reason),
         })?;
         match frame {
-            Frame::End => return Ok((head, end, false)),
-            Frame::Torn if last => return Ok((head, end, true)),
-            Frame::Torn => return Err(corrupt(head.count, "a sealed epoch is incomplete")),
+            Frame::Torn if !last => {
+                return Err(corrupt(head.count, "a sealed epoch is incomplete"));
+            }
+            Frame::End | Frame::Torn => {
+                return Ok(Checked {
+                    head,
+                    end,
+                    torn: matches!(frame, Frame::Torn),
+                    tree,
+                });
+            }
             Frame::Record(payload, stored) => {
                 let next = head.next(&payload);
                 if next.hash != stored {
                     let reason = "its hash does not match its contents and history";
                     return Err(corrupt(head.count, reason));
                 }
+                tree.push(merkle::leaf(&payload));
                 visit(next, serde_json::from_slice(&payload)?)?;
                 head = next;
                 end += 4 + payload.len() as u64 + 32;

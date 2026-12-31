@@ -8,7 +8,7 @@
 use crate::error::{Error, Result};
 use crate::hashing::hex;
 use crate::index::Index;
-use crate::ledger::{Check, DEFAULT_EPOCH_BYTES, Entry, Event, Head, Ledger};
+use crate::ledger::{Check, DEFAULT_EPOCH_BYTES, Entry, Event, Head, Ledger, Seal};
 use crate::queue::Queue;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -137,6 +137,16 @@ impl Store {
     /// How many epoch files the ledger is split into.
     pub fn epochs(&self) -> u32 {
         self.ledger.epochs()
+    }
+
+    /// Finish the ledger's current epoch now. See [`Ledger::seal`].
+    pub fn seal(&mut self) -> Result<Option<Seal>> {
+        self.ledger.seal()
+    }
+
+    /// The seal files of all finished epochs, oldest first.
+    pub fn seals(&self) -> Vec<PathBuf> {
+        self.ledger.seals()
     }
 
     /// Where a half-written record was put, if the last run was cut short.

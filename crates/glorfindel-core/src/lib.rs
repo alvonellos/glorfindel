@@ -43,6 +43,7 @@ pub mod queue;
 pub mod scan;
 pub mod secrets;
 pub mod store;
+pub mod timestamp;
 pub mod verdict;
 
 pub use error::{Error, Result};

@@ -7,6 +7,8 @@
 //! Exit codes: 0 for success, 1 for "nothing found" or "not finished yet", 2 for
 //! an error.
 
+mod anchor;
+
 use clap::{Parser, Subcommand};
 use glorfindel_core::config::Config;
 use glorfindel_core::index::{ContentRecord, FileRecord};
@@ -83,6 +85,19 @@ pub enum Command {
     },
     /// Check every record in the ledger.
     Verify,
+    /// Get a public timestamp for every finished part of the ledger.
+    ///
+    /// Sends one salted hash per part to OpenTimestamps servers, which put it in
+    /// the Bitcoin blockchain for free. No file names, hashes or computer names
+    /// leave this computer. The proofs can be checked with the standard `ots` tool.
+    Anchor {
+        /// Finish the current part of the ledger first, so that it is included.
+        #[arg(long)]
+        seal: bool,
+        /// Server to ask. Can be given more than once.
+        #[arg(long, default_values = anchor::CALENDARS)]
+        calendar: Vec<String>,
+    },
     /// Build the search index again from the ledger.
     Rebuild,
     /// Show the settings in use, or write them to a file for editing.
@@ -124,6 +139,15 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
                 .and_then(|()| say(out, format_args!("epochs   {}", store.epochs())))
                 .and_then(|()| say(out, format_args!("head     {}", head.hex())))
                 .map(|()| 0)
+        }
+        Command::Anchor { seal, calendar } => {
+            // Checked completely first, because a timestamp on a damaged history
+            // would be worse than none.
+            let mut store = opened(open_checked(&folder), log)?;
+            if seal {
+                store.seal()?;
+            }
+            anchor::run(&store.seals(), &calendar, out, log)?
         }
         Command::Rebuild => {
             let store = opened(Store::rebuild(&folder), log)?;

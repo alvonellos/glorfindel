@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 glorfindel-core.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

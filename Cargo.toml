@@ -36,6 +36,8 @@ sysinfo = { version = "0.40", default-features = false, features = ["system", "d
 tempfile = "3.27"
 thiserror = "2.0"
 toml = "1.1"
+# rustls needs no OpenSSL on any system.
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
 winapi-util = "0.1"
 winreg = "0.56"
 
