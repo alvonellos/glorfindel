@@ -24,7 +24,7 @@ from a local list, so this checks the program but not the online services.
 
 `CAUGHT` for `eicar.com` means that the whole chain works. If it says `BLOCKED`,
 Windows Defender deleted the file first. In the virtual machine only, exclude the
-temporary folder in Windows Security, or turn real-time protection off, and run it again.
+temporary folder and your samples folder in Windows Security, or turn real-time protection off, and run it again.
 
 ## With your own samples
 
@@ -55,6 +55,6 @@ Only hashes are sent, never the files.
 
 Expect some misses. Glorfindel compares hashes, so a sample that was changed by one
 byte, or that nobody has reported yet, is unknown. The free VirusTotal key allows 4
-lookups a minute and 500 a day, so with many samples most stay unanswered. They
-count as missed until they are looked up.
+lookups a minute and 500 a day, and an unanswered sample counts as missed. Add
+`-WaitMinutes 30` to keep asking. Plan about one minute for every 4 samples.
 Glorfindel looks up programs and scripts only, so an infected document or archive is missed too.

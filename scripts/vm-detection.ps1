@@ -24,17 +24,19 @@ param(
     [string] $Samples,
     [string] $Report = 'vm-detection-report.md',
     # Send nothing. The test file is recognised from a local list instead.
-    [switch] $Offline
+    [switch] $Offline,
+    # Keep asking for this long when the free key's limit is reached.
+    [int] $WaitMinutes = 0
 )
 
 $ErrorActionPreference = 'Stop'
-$program = (Resolve-Path -LiteralPath $Glorfindel).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ('glorfindel-test-' + [guid]::NewGuid())
 $data = Join-Path $work 'data'
 $files = Join-Path $work 'files'
 $rows = New-Object System.Collections.Generic.List[string]
 $missed = 0
 $blocked = 0
+$program = ''
 
 function Invoke-Glorfindel {
     $output = & $program --data-dir $data @args
@@ -73,6 +75,7 @@ function Test-File([string] $Path, [string] $Name, [string] $Sha256) {
 }
 
 try {
+    $program = (Resolve-Path -LiteralPath $Glorfindel).Path
     New-Item -ItemType Directory -Path $data, $files | Out-Null
     # Look only at the test files, not at the whole computer.
     [IO.File]::WriteAllText((Join-Path $data 'glorfindel.toml'), "discover = false`nhot_folders = []`nexclude = []`n")
@@ -87,12 +90,19 @@ try {
         Start-Sleep -Seconds 2
         [IO.File]::ReadAllBytes($eicarPath) | Out-Null
     } catch {
-        $blocked = 1
-        Add-Result 'eicar.com' 'BLOCKED' 'another antivirus removed it first, see the guide'
+        Remove-Item -LiteralPath $eicarPath -Force -ErrorAction SilentlyContinue
     }
 
     $targets = @($files)
-    if ($Samples) { $targets += (Resolve-Path -LiteralPath $Samples).Path }
+    # Listed before the scan, so that a sample that another antivirus removes
+    # meanwhile is reported instead of forgotten.
+    $mine = @()
+    if ($Samples) {
+        $folder = (Resolve-Path -LiteralPath $Samples).Path
+        $targets += $folder
+        $mine = @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force)
+        if (-not $mine) { throw "there are no samples in $folder" }
+    }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $scan = Invoke-Glorfindel scan @targets
     if ($scan.Code -ne 0) { throw "the scan failed with code $($scan.Code): $($scan.Text -join ' ')" }
@@ -108,14 +118,31 @@ try {
         $import = Invoke-Glorfindel import-hashes $list --name eicar
         if ($import.Code -ne 0) { throw "the list could not be added: $($import.Text -join ' ')" }
     }
+    $deadline = (Get-Date).AddMinutes($WaitMinutes)
     $check = Invoke-Glorfindel check --limit 500
+    while ($check.Code -eq 1 -and (Get-Date) -lt $deadline -and -not ($check.Text -match 'no API key')) {
+        Start-Sleep -Seconds 61
+        $check = Invoke-Glorfindel check --limit 500
+    }
     if ($check.Code -gt 1) { throw "the lookup failed: $($check.Text -join ' ')" }
     $note = "Lookup finished with code $($check.Code). " + (($check.Text | Select-Object -Last 3) -join ' ')
 
-    if (-not $blocked) { Test-File $eicarPath 'eicar.com' $eicarHash }
-    if ($Samples) {
-        Get-ChildItem -LiteralPath $Samples -Recurse -File -Force |
-            ForEach-Object { Test-File $_.FullName $_.Name '' }
+    if (Test-Path -LiteralPath $eicarPath) { Test-File $eicarPath 'eicar.com' $eicarHash }
+    else {
+        $blocked = 1
+        Add-Result 'eicar.com' 'BLOCKED' 'another antivirus removed it first, see the guide'
+    }
+    foreach ($sample in $mine) {
+        $readable = $false
+        try {
+            $stream = [IO.File]::OpenRead($sample.FullName)
+            $stream.Dispose()
+            $readable = $true
+        } catch {
+            $blocked = 1
+            Add-Result $sample.Name 'BLOCKED' 'removed or locked by another antivirus'
+        }
+        if ($readable) { Test-File $sample.FullName $sample.Name '' }
     }
 
     $version = & $program --version

@@ -43,11 +43,11 @@ fn too_small_says_what_is_needed() {
 }
 
 #[test]
-fn all_eight_verdict_counts_fit_the_smallest_screen() {
+fn all_verdict_counts_fit_the_smallest_screen() {
     let mut app = done_app();
     let out = ui::render_to_string(&mut app, MIN_SIZE.0, MIN_SIZE.1);
-    for v in Verdict::ALL {
-        assert!(out.contains(v.label()), "{} missing from\n{out}", v.label());
+    for triage in ["DIRTY 2", "QUESTIONABLE 6", "NO DETECTIONS 1"] {
+        assert!(out.contains(triage), "{triage} missing from\n{out}");
     }
 }
 
@@ -69,10 +69,11 @@ fn hostile_computer_names_are_cleaned_too() {
     let mut stub = Stub::new(Vec::new());
     stub.nodes = vec![Node {
         name: "a\x1bb".into(),
+        you: false,
         leader: true,
         online: true,
         uptime_secs: 1,
-        files_hashed: 0,
+        files_hashed: Some(0),
     }];
     let mut app = App::new(stub);
     keys(&mut app, "4");
@@ -102,7 +103,7 @@ fn empty_states_explain_themselves() {
 #[test]
 fn leaderless_group_says_none() {
     let mut app = App::new(Stub::new(Vec::new()));
-    assert!(screen(&mut app).contains("leader: none"));
+    assert!(screen(&mut app).contains("server: none"));
 }
 
 #[test]
@@ -136,4 +137,83 @@ fn verdicts_that_are_not_known_good_are_never_green() {
             "{v:?}"
         );
     }
+}
+
+#[test]
+fn a_first_run_explains_itself_before_anything_else() {
+    let mut app = App::new(glorfindel_tui::source::SampleSource::new());
+    let out = screen(&mut app);
+    for line in [
+        "Check your files for known malware.",
+        "Only file fingerprints",
+        "never uploaded",
+        "Press s to start.",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    assert!(
+        !out.contains("MALICIOUS"),
+        "no empty counters on a first run"
+    );
+}
+
+#[test]
+fn the_scan_prompt_is_never_empty() {
+    let mut app = App::new(glorfindel_tui::source::SampleSource::new());
+    keys(&mut app, "s");
+    assert!(!app.input.is_empty());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, "Scan started");
+}
+
+#[test]
+fn the_headline_follows_the_worst_finding() {
+    let headline = |files: Vec<_>| screen(&mut App::new(Stub::new(files)));
+    assert!(
+        headline(vec![record("/a", Verdict::Malicious)]).contains("1 malicious file(s): press 5")
+    );
+    assert!(headline(vec![record("/a", Verdict::Suspicious)]).contains("Suspicious files found"));
+    assert!(headline(vec![record("/a", Verdict::NotFound)]).contains("not proof of safety"));
+}
+
+#[test]
+fn help_explains_each_verdict_when_there_is_room() {
+    let mut app = done_app();
+    keys(&mut app, "?");
+    let tall = ui::render_to_string(&mut app, 100, 30);
+    for v in Verdict::ALL {
+        assert!(tall.contains(v.meaning()), "{}", v.label());
+    }
+    let short = ui::render_to_string(&mut app, 80, 20);
+    assert!(!short.contains(Verdict::NotFound.meaning()));
+    assert!(short.contains("any key closes this"));
+}
+
+#[test]
+fn file_details_say_what_to_do() {
+    for (verdict, advice) in [
+        (Verdict::Malicious, "Do not open it."),
+        (Verdict::Suspicious, "Do not run it until"),
+        (Verdict::KnownGood, "What to do: Nothing."),
+        (Verdict::NoDetections, "If you do not recognise it"),
+    ] {
+        let mut app = App::new(Stub::new(vec![record("/a", verdict)]));
+        keys(&mut app, "2");
+        press(&mut app, KeyCode::Enter);
+        let out = screen(&mut app);
+        assert!(
+            out.contains(advice) && out.contains("Esc goes back"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_hash_is_named_as_missing() {
+    let mut file = record("/a", Verdict::Error);
+    file.sha256.clear();
+    let mut app = App::new(Stub::new(vec![file]));
+    keys(&mut app, "2");
+    press(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("SHA-256: unavailable"));
 }

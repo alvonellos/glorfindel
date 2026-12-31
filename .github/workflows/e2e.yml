@@ -37,6 +37,8 @@ jobs:
         run: Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Continue
       - name: Real program, fake services
         run: cargo test --locked -p glorfindel --features fake-services -- --include-ignored
+      - name: The switch to fake services
+        run: cargo test --locked -p glorfindel-lookup --features fake-services --lib setup
       - name: Fake services are refused in a release build
         shell: bash
         run: |

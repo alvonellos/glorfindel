@@ -48,6 +48,40 @@ const FORMATS: &[(&str, usize)] = &[
     ("AIza", 35),
 ];
 
+/// How the file's text is stored.
+///
+/// NOTE(2026-12-31, Claude): Windows writes registry exports and much PowerShell
+/// output as UTF-16, where every second byte of plain text is zero. Those files
+/// used to pass for programs, so secrets in them went unnoticed.
+#[derive(Clone, Copy)]
+enum Text {
+    /// One byte per plain character.
+    Bytes,
+    /// UTF-16, with the position of the low byte in each pair.
+    Wide(usize),
+}
+
+/// Tell the two apart by the file's first bytes.
+fn detect(start: &[u8]) -> Text {
+    let wide = |zero: usize| {
+        start.len() == START
+            && start
+                .iter()
+                .enumerate()
+                .all(|(i, b)| (*b == 0) == (i % 2 == zero))
+    };
+    match start {
+        [0xff, 0xfe, ..] => Text::Wide(0),
+        [0xfe, 0xff, ..] => Text::Wide(1),
+        _ if wide(1) => Text::Wide(0),
+        _ if wide(0) => Text::Wide(1),
+        _ => Text::Bytes,
+    }
+}
+
+/// How many bytes are collected before deciding.
+const START: usize = 8;
+
 /// Watches a file's contents as they stream past.
 ///
 /// ```
@@ -58,6 +92,10 @@ const FORMATS: &[(&str, usize)] = &[
 /// ```
 #[derive(Default)]
 pub struct Finder {
+    start: Vec<u8>,
+    text: Option<Text>,
+    /// First byte of a UTF-16 pair that was split between two parts.
+    half: Option<u8>,
     line: Vec<u8>,
     seen: usize,
     binary: bool,
@@ -71,6 +109,41 @@ impl Finder {
             return;
         }
         self.seen += data.len();
+        if self.text.is_some() {
+            return self.decode(data);
+        }
+        self.start.extend(data);
+        if self.start.len() >= START {
+            self.begin();
+        }
+    }
+
+    /// Decide how the text is stored and examine what was collected.
+    fn begin(&mut self) {
+        let start = std::mem::take(&mut self.start);
+        self.text = Some(detect(&start[..start.len().min(START)]));
+        self.decode(&start);
+    }
+
+    fn decode(&mut self, data: &[u8]) {
+        let Some(Text::Wide(low)) = self.text else {
+            return self.take(data);
+        };
+        let mut bytes = self.half.take().into_iter().chain(data.iter().copied());
+        let mut plain = Vec::with_capacity(data.len() / 2 + 1);
+        while let Some(first) = bytes.next() {
+            let Some(second) = bytes.next() else {
+                self.half = Some(first);
+                break;
+            };
+            let pair = [first, second];
+            // Anything beyond plain characters can't be part of a key.
+            plain.push(if pair[1 - low] == 0 { pair[low] } else { 0xff });
+        }
+        self.take(&plain);
+    }
+
+    fn take(&mut self, data: &[u8]) {
         // Checked even after a find, since a zero byte means this is not text.
         if data.contains(&0) {
             self.binary = true;
@@ -95,6 +168,9 @@ impl Finder {
 
     /// Whether anything was found.
     pub fn finish(mut self) -> bool {
+        if self.text.is_none() {
+            self.begin();
+        }
         self.examine();
         self.found && !self.binary
     }
@@ -216,6 +292,34 @@ mod tests {
         finder.update(b"\0\x01");
         finder.update(b"more");
         assert!(!finder.finish());
+    }
+
+    #[test]
+    fn windows_text_files_are_read_too() {
+        let text = format!("name=x\r\npassword = {RANDOM}{RANDOM}\r\né");
+        let little = |t: &str| {
+            t.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let big = |t: &str| {
+            t.encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>()
+        };
+        let marked = format!("\u{feff}{text}");
+        for wide in [little(&marked), big(&marked), little(&text), big(&text)] {
+            for size in [1, 7, wide.len()] {
+                let mut finder = Finder::default();
+                wide.chunks(size).for_each(|c| finder.update(c));
+                assert!(finder.finish(), "in parts of {size}");
+            }
+            let mut program = Finder::default();
+            program.update(&wide);
+            program.update(&[0; 4]);
+            assert!(!program.finish(), "zero characters mean this is not text");
+        }
+        assert!(!Finder::default().finish());
     }
 
     #[test]

@@ -30,5 +30,6 @@ engine.purge(id, &Confirmation::by_user([id]))?;   // permanent, ask separately
 * Other hard links to a quarantined file stay where they are.
 * A program that is running can block removal on Windows. The item stays
   flagged with the error; stop the process and retry.
-* Restore and purge are not repaired by `recover`; only interrupted quarantines.
+* `recover` repairs interrupted quarantines. An interrupted restore is finished by
+  restoring again. An interrupted purge is finished by purging again.
 * The vault XOR disarms files. It is not encryption.

@@ -129,7 +129,7 @@ fn opinions_are_shown_with_their_source() {
         state: glorfindel_core::verdict::State::Malicious,
         detail: "60 of 72 engines".into(),
         license: "test".into(),
-        checked: 0,
+        checked: i64::MAX, // Recorded as "now".
     };
     store
         .record(vec![glorfindel_core::ledger::Event::Verdict(opinion)])
@@ -282,6 +282,20 @@ fn there_is_a_default_data_folder() {
     assert!(default_data_dir().unwrap().ends_with("glorfindel"));
 }
 
+#[test]
+fn anchoring_seals_the_ledger_but_needs_a_finished_part() {
+    let s = setup();
+    let nowhere = ["--calendar", "http://127.0.0.1:1"];
+    let (code, text) = s.run(&["anchor", nowhere[0], nowhere[1]]);
+    assert_eq!((code, text.contains("Use --seal")), (1, true), "{text}");
+    s.write("a", "abc");
+    s.scan();
+    let (code, text) = s.run(&["anchor", "--seal", nowhere[0], nowhere[1]]);
+    assert_eq!((code, text.contains("waiting      1")), (1, true), "{text}");
+    assert!(s.data.path().join("ledger/00000000.seal").is_file());
+    assert!(s.run(&["verify"]).1.contains("epochs   2"));
+}
+
 const SOURCES_OFF: &str = "[virustotal]\nenabled = false\nlimit = { per_minute = 1, per_day = 1 }\n\
 [circl]\nenabled = false\nlimit = { per_minute = 1, per_day = 1 }\n\
 [malwarebazaar]\nenabled = false\nlimit = { per_minute = 1, per_day = 1 }\n";
@@ -332,20 +346,6 @@ fn check_records_what_a_source_says() {
 fn check_never_calls_an_unlisted_file_clean() {
     let (_, out) = check_offline(|_| "0".repeat(64));
     assert!(out.contains("Unknown"), "{out}");
-}
-
-#[test]
-fn anchoring_seals_the_ledger_but_needs_a_finished_part() {
-    let s = setup();
-    let nowhere = ["--calendar", "http://127.0.0.1:1"];
-    let (code, text) = s.run(&["anchor", nowhere[0], nowhere[1]]);
-    assert_eq!((code, text.contains("Use --seal")), (1, true), "{text}");
-    s.write("a", "abc");
-    s.scan();
-    let (code, text) = s.run(&["anchor", "--seal", nowhere[0], nowhere[1]]);
-    assert_eq!((code, text.contains("waiting      1")), (1, true), "{text}");
-    assert!(s.data.path().join("ledger/00000000.seal").is_file());
-    assert!(s.run(&["verify"]).1.contains("epochs   2"));
 }
 
 #[test]

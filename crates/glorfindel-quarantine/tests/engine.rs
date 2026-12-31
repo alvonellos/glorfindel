@@ -343,8 +343,21 @@ fn raw(p: &Path) -> Vec<u8> {
         .collect()
 }
 
+impl Lab {
+    /// The name a file has while the engine is moving it.
+    fn staged(&self, name: &str, id: i64) -> PathBuf {
+        self.root().join(format!(".{name}.glorfindel-{id}"))
+    }
+}
+
 /// Fake a crash by writing the half-finished row the engine would leave.
 fn crash(lab: &Lab, id: i64, staged: &Path, sealed: &Path) {
+    // The engine records real locations, without links or short names.
+    let real = |p: &Path| {
+        let parent = p.parent().unwrap().canonicalize().unwrap();
+        parent.join(p.file_name().unwrap())
+    };
+    let (staged, sealed) = (&real(staged), &real(sealed));
     let conn = rusqlite::Connection::open(lab.root().join("g.db")).unwrap();
     conn.execute(
         "UPDATE remediation SET state = 'in_progress', staged_raw = ?1, vault_raw = ?2 WHERE id = ?3",
@@ -358,7 +371,7 @@ fn recover_undoes_a_move_that_stopped_before_removal() {
     let lab = Lab::new();
     let (p, id) = lab.file("a", b"x");
     let engine = lab.engine();
-    let (staged, sealed) = (lab.root().join(".a.tmp"), lab.root().join("vault/partial"));
+    let (staged, sealed) = (lab.staged("a", id), lab.root().join("vault/partial"));
     fs::rename(&p, &staged).unwrap();
     fs::write(&sealed, b"half").unwrap();
     crash(&lab, id, &staged, &sealed);
@@ -376,7 +389,7 @@ fn recover_completes_a_move_that_already_removed_the_original() {
     let sealed = lab.root().join("vault/done");
     fs::remove_file(&p).unwrap();
     fs::write(&sealed, b"whole").unwrap();
-    crash(&lab, id, &lab.root().join(".a.tmp"), &sealed);
+    crash(&lab, id, &lab.staged("a", id), &sealed);
     engine.recover().unwrap();
     assert_eq!(lab.state(id), State::Quarantined);
 }
@@ -387,12 +400,7 @@ fn recover_resets_a_move_that_never_started_and_ignores_the_rest() {
     let (_, id) = lab.file("a", b"x");
     let engine = lab.engine();
     assert!(engine.recover().unwrap().is_empty());
-    crash(
-        &lab,
-        id,
-        &lab.root().join("no"),
-        &lab.root().join("vault/no"),
-    );
+    crash(&lab, id, &lab.staged("a", id), &lab.root().join("vault/no"));
     engine.recover().unwrap();
     assert_eq!(lab.state(id), State::Flagged);
 }
@@ -532,7 +540,7 @@ fn recover_skips_a_blocked_item_and_repairs_the_others() {
     let (a, x) = lab.file("a", b"1");
     let (b, y) = lab.file("b", b"2");
     let engine = lab.engine();
-    let (sa, sb) = (lab.root().join(".a.tmp"), lab.root().join(".b.tmp"));
+    let (sa, sb) = (lab.staged("a", x), lab.staged("b", y));
     fs::rename(&a, &sa).unwrap();
     fs::rename(&b, &sb).unwrap();
     fs::write(&a, b"someone new").unwrap();
@@ -543,6 +551,48 @@ fn recover_skips_a_blocked_item_and_repairs_the_others() {
     assert_eq!(fs::read(&sa).unwrap(), b"1");
     assert_eq!(fs::read(&a).unwrap(), b"someone new");
     assert_eq!(fs::read(&b).unwrap(), b"2");
+}
+
+/// The database lies in a folder that other programs can write to.
+#[test]
+fn recover_never_follows_an_edited_row_to_other_files() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    let (other, victim) = (lab.root().join("other"), lab.root().join("victim"));
+    fs::write(&other, b"other").unwrap();
+    fs::write(&victim, b"victim").unwrap();
+    let good = (lab.staged("a", id), lab.root().join("vault/a"));
+    fs::rename(&p, &good.0).unwrap();
+    for (staged, sealed) in [(&other, &good.1), (&good.0, &victim)] {
+        crash(&lab, id, staged, sealed);
+        assert!(engine.recover().unwrap().is_empty());
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim");
+        assert!(!p.exists());
+    }
+}
+
+#[test]
+fn a_restore_that_was_cut_short_can_be_repeated() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    engine.quarantine(id, &yes(id)).unwrap();
+    // Cut short while writing.
+    let temp = lab.root().join(format!(".glorfindel-restore-{id}"));
+    fs::write(&temp, b"half").unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), b"x");
+    assert!(!temp.exists());
+
+    // Cut short after the file was back, before that was written down.
+    lab.store.set_selected(id, true).unwrap();
+    engine.quarantine(id, &yes(id)).unwrap();
+    fs::write(&p, b"x").unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(lab.state(id), State::Restored);
+    assert_eq!(fs::read_dir(lab.root().join("vault")).unwrap().count(), 0);
 }
 
 struct Answer(Option<bool>);

@@ -3,6 +3,7 @@
 mod common;
 
 use common::record;
+use glorfindel_tui::cli::{default_token_file, parse};
 use glorfindel_tui::model::{Quota, ScanPhase, ScanStatus, Verdict, after_actions};
 use glorfindel_tui::sanitize::{clean, fit, is_deceptive};
 use glorfindel_tui::source::{DataSource, SampleSource};
@@ -52,6 +53,7 @@ fn ratio_handles_unknown_zero_and_overrun() {
         files_done: 3,
         files_total: None,
         current: String::new(),
+        flagged: 0,
     };
     assert_eq!(s.ratio(), None);
     s.files_total = Some(0);
@@ -123,4 +125,97 @@ fn clean_is_idempotent() {
 #[test]
 fn fit_keeps_the_file_name() {
     assert!(fit("/a/b/c/d/e/f/g/h/payload.exe", 20).ends_with("payload.exe"));
+}
+
+#[test]
+fn command_line_defaults_to_the_local_server() {
+    let o = parse(Vec::<String>::new()).unwrap();
+    assert!(!o.demo && !o.once && !o.help);
+    assert_eq!(o.addr.to_string(), "127.0.0.1:7878");
+    assert_eq!(o.token_file, None);
+}
+
+#[test]
+fn command_line_reads_every_option() {
+    let o = parse([
+        "--demo",
+        "--once",
+        "-h",
+        "--addr",
+        "127.0.0.1:9",
+        "--token-file",
+        "t",
+    ])
+    .unwrap();
+    assert!(o.demo && o.once && o.help);
+    assert_eq!(o.addr.port(), 9);
+    assert_eq!(o.token_file.as_deref(), Some(std::path::Path::new("t")));
+    assert!(parse(["--help"]).unwrap().help);
+    assert!(parse(["--addr", "[::1]:7878"]).is_ok());
+}
+
+#[test]
+fn command_line_mistakes_are_explained() {
+    let why = |args: &[&str]| parse(args.iter().copied()).unwrap_err();
+    assert!(why(&["--addr"]).contains("needs a value"));
+    assert!(why(&["--token-file"]).contains("needs a value"));
+    assert!(why(&["--addr", "host"]).contains("not an address"));
+    assert!(why(&["--addr", "192.168.1.5:80"]).contains("on this computer"));
+    assert!(why(&["--addr", "0.0.0.0:80"]).contains("on this computer"));
+    assert!(why(&["scan"]).contains("unknown option"));
+}
+
+#[test]
+fn the_default_token_file_is_in_the_glorfindel_folder() {
+    let path = default_token_file().expect("tests run with a home folder");
+    assert!(path.ends_with("glorfindel/api.token"), "{path:?}");
+}
+
+#[test]
+fn every_verdict_has_a_plain_meaning_and_none_promises_safety() {
+    for v in Verdict::ALL {
+        let meaning = v.meaning();
+        assert!(!meaning.is_empty());
+        assert!(
+            !meaning.contains("is safe") || meaning.contains("not proof"),
+            "{meaning}"
+        );
+    }
+}
+
+#[test]
+fn isolation_advice_names_the_affected_computers_once_each() {
+    let mut files: Vec<_> = ["boreas", "atlas", "boreas"]
+        .iter()
+        .map(|_| record("/a", Verdict::Malicious))
+        .collect();
+    for (file, node) in files.iter_mut().zip(["boreas", "atlas", "boreas"]) {
+        file.node = node.to_string();
+    }
+    let actions = after_actions(&files, ScanPhase::Done);
+    assert!(
+        actions[0]
+            .text
+            .starts_with("Disconnect atlas, boreas from the network"),
+        "{}",
+        actions[0].text
+    );
+}
+
+#[test]
+fn isolation_advice_says_this_computer_when_it_has_no_name() {
+    for name in ["", "local"] {
+        let mut file = record("/a", Verdict::Malicious);
+        file.node = name.to_string();
+        assert!(
+            after_actions(&[file], ScanPhase::Done)[0]
+                .text
+                .contains("this computer")
+        );
+    }
+}
+
+#[test]
+fn a_failed_scan_asks_for_a_rescan() {
+    assert_eq!(after_actions(&[], ScanPhase::Failed)[0].id, "rescan");
 }

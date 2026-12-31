@@ -11,8 +11,10 @@
 mod support;
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use support::{Fake, QUOTA, Seen, hashes, leak};
 use tempfile::TempDir;
 
@@ -200,11 +202,17 @@ fn a_copy_named_aragorn_starts_in_remediate_mode() {
     let name = format!("aragorn{}", std::env::consts::EXE_SUFFIX);
     let renamed = computer.work.path().join(name);
     fs::copy(env!("CARGO_BIN_EXE_glorfindel"), &renamed).unwrap();
-    let done = Command::new(renamed)
-        .arg("--data-dir")
-        .arg(computer.data())
-        .output()
-        .unwrap();
+    // Another test may hold the new file open for a moment while it starts a
+    // process of its own, and Linux won't run a file that is open for writing.
+    let done = loop {
+        let mut command = Command::new(&renamed);
+        match command.arg("--data-dir").arg(computer.data()).output() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => break done.unwrap(),
+        }
+    };
     let text = String::from_utf8_lossy(&done.stdout);
     assert!(text.contains("Nothing is flagged"), "{done:?}");
 }

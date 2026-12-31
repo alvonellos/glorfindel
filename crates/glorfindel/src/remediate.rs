@@ -7,10 +7,10 @@
 //! one wrong verdict on a system file could stop a computer from starting.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glorfindel_core::Error;
 use glorfindel_core::ledger::Event;
@@ -46,7 +46,11 @@ pub enum Action {
     /// Delete quarantined files for good. Cannot be undone.
     Purge(Confirmed),
     /// Repair moves that were cut short by a crash or a power cut.
-    Recover,
+    Recover {
+        /// Do it. Without this, only show what was cut short.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// Which files, and whether a person really means it.
@@ -72,8 +76,18 @@ pub fn by_name(words: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut words: Vec<OsString> = words.into_iter().collect();
     let named = words.first().and_then(|name| Path::new(name).file_stem());
     let remediates = named.is_some_and(|name| name.eq_ignore_ascii_case("aragorn"));
-    if remediates && words.get(1).is_none_or(|word| word != "remediate") {
-        words.insert(1, "remediate".into());
+    // The command comes first, except for the one option that may precede it.
+    let mut at = 1;
+    while let Some(word) = words.get(at) {
+        at += match word.to_str() {
+            Some("--data-dir") => 2,
+            Some(text) if text.starts_with("--data-dir=") => 1,
+            _ => break,
+        };
+    }
+    let at = at.min(words.len());
+    if remediates && words.get(at).is_none_or(|word| word != "remediate") {
+        words.insert(at, "remediate".into());
     }
     words
 }
@@ -108,11 +122,40 @@ fn failed(e: glorfindel_quarantine::Error) -> Error {
     Error::io("remediation.sqlite", io::Error::other(e))
 }
 
+/// Whether the file that was judged is still where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    Same,
+    Changed,
+    Gone,
+}
+
+fn presence(path: &Path, sha256: &str) -> Presence {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Presence::Gone,
+        Ok(meta) if !meta.is_file() => Presence::Changed,
+        // A file that can't be read is still a problem, so keep it listed.
+        _ => match glorfindel_quarantine::sha256_file(path) {
+            Ok(now) if now != sha256 => Presence::Changed,
+            _ => Presence::Same,
+        },
+    }
+}
+
+/// Waiting for a decision, and still the file that was judged.
+fn waiting(item: &Item) -> bool {
+    item.state == State::Flagged && presence(&item.path, &item.sha256) == Presence::Same
+}
+
 /// List every file that a source called malicious or suspicious, and tick the
 /// malicious ones. A box that a person unticked stays unticked.
 fn flag(store: &mut Store, items: &glorfindel_quarantine::Store) -> Result<(), Error> {
-    let known = items.list().map_err(failed)?;
-    let mut known: HashSet<i64> = known.iter().map(|item| item.id).collect();
+    let known: HashMap<(PathBuf, String), State> = items
+        .list()
+        .map_err(failed)?
+        .into_iter()
+        .map(|item| ((item.path, item.sha256), item.state))
+        .collect();
     for file in store.index.detections(FLAG_LIMIT)? {
         let Some(content) = &file.content else {
             continue;
@@ -128,9 +171,16 @@ fn flag(store: &mut Store, items: &glorfindel_quarantine::Store) -> Result<(), E
             _ => continue,
         };
         let path = decode(&file.path);
+        let before = known.get(&(path.clone(), sha256.clone()));
+        // The index remembers a file until the next scan, even after it was
+        // moved or deleted. Only list, or list again, what is really there.
+        if matches!(before, None | Some(State::Purged)) && presence(&path, sha256) != Presence::Same
+        {
+            continue;
+        }
         let finding = Finding::new(&path, sha256, verdict, &worst.source, &worst.detail);
         if let Some(id) = items.flag(&finding).map_err(failed)?
-            && known.insert(id)
+            && matches!(before, None | Some(State::Purged))
         {
             store.record(vec![Event::Remediation {
                 item: id.to_string(),
@@ -149,7 +199,11 @@ fn flag(store: &mut Store, items: &glorfindel_quarantine::Store) -> Result<(), E
 fn show(item: &Item, lines: &mut Vec<String>) {
     let ticked = if item.selected { "x" } else { " " };
     let state = match item.state {
-        State::Flagged => "flagged",
+        State::Flagged => match presence(&item.path, &item.sha256) {
+            Presence::Same => "flagged",
+            Presence::Changed => "changed",
+            Presence::Gone => "gone",
+        },
         State::InProgress => "interrupted",
         State::Quarantined => "quarantined",
         State::Restored => "restored",
@@ -191,13 +245,25 @@ pub fn remediate(
         None => list(&items.list().map_err(failed)?, &mut lines),
         Some(Action::Tick { ids }) => tick(&items, &ids, true, &mut lines),
         Some(Action::Untick { ids }) => tick(&items, &ids, false, &mut lines),
-        Some(Action::Recover) => {
+        Some(Action::Recover { yes: false }) => {
+            let mut cut_short = items.list().map_err(failed)?;
+            cut_short.retain(|item| item.state == State::InProgress);
+            for item in &cut_short {
+                show(item, &mut lines);
+            }
+            lines.push(match cut_short.len() {
+                0 => "Nothing to repair.".into(),
+                _ => "Nothing was changed. Repair with: glorfindel remediate recover --yes".into(),
+            });
+            u8::from(!cut_short.is_empty())
+        }
+        Some(Action::Recover { yes: true }) => {
             let repaired = engine.recover().map_err(failed)?;
             lines.push(format!("{} repaired.", repaired.len()));
             0
         }
         Some(Action::Quarantine(which)) => {
-            let from = |item: &Item| item.state == State::Flagged && item.selected;
+            let from = |item: &Item| item.selected && waiting(item);
             let act = |id, ok: &_| engine.quarantine(id, ok);
             confirmed("quarantine", &items, &which, from, act, &mut lines)?
         }
@@ -219,18 +285,19 @@ fn list(items: &[Item], lines: &mut Vec<String>) -> u8 {
     for item in items {
         show(item, lines);
     }
-    let count = |state| items.iter().filter(|item| item.state == state).count();
+    let interrupted = items.iter().any(|item| item.state == State::InProgress);
+    let ticked = items.iter().any(|item| item.selected && waiting(item));
     if items.is_empty() {
         // Not "clean": it may only mean that nothing was looked up yet.
         lines.push("Nothing is flagged. Only files that `check` looked up can be.".into());
     }
-    if count(State::InProgress) > 0 {
+    if interrupted {
         lines.push("Repair the interrupted moves with: glorfindel remediate recover".into());
     }
-    if count(State::Flagged) > 0 {
+    if ticked {
         lines.push("See what would be moved with: glorfindel remediate quarantine".into());
     }
-    u8::from(count(State::InProgress) + count(State::Flagged) > 0)
+    u8::from(interrupted || ticked)
 }
 
 fn tick(
@@ -399,6 +466,24 @@ mod tests {
         let vault = fs::read_dir(pc.data().join("vault")).unwrap();
         assert_eq!(vault.count(), 0);
         assert_eq!(pc.remediate(&["restore", "1", "--yes"]).0, 1);
+
+        // The index still remembers the file, but it is gone for good.
+        let (code, text) = pc.remediate(&[]);
+        assert!(code == 0 && text.contains("purged"), "{text}");
+        // The same malware coming back is news.
+        fs::write(&pc.file, &before).unwrap();
+        let (code, text) = pc.remediate(&[]);
+        assert!(code == 1 && text.contains("[x] flagged"), "{text}");
+    }
+
+    #[test]
+    fn a_flagged_file_that_someone_deleted_is_not_left_waiting() {
+        let pc = pc(Opined::Malicious);
+        assert_eq!(pc.remediate(&[]).0, 1);
+        fs::remove_file(&pc.file).unwrap();
+        let (code, text) = pc.remediate(&[]);
+        assert!(code == 0 && text.contains("gone"), "{text}");
+        assert!(pc.remediate(&["quarantine"]).1.contains("Nothing to"));
     }
 
     #[test]
@@ -451,7 +536,9 @@ mod tests {
     #[test]
     fn a_file_that_changed_since_the_verdict_is_left_alone() {
         let pc = pc(Opined::Malicious);
+        pc.remediate(&[]);
         fs::write(&pc.file, "#!/bin/sh\necho something else\n").unwrap();
+        assert!(pc.remediate(&[]).1.contains("changed"));
         let (code, text) = pc.remediate(&["quarantine", "1", "--yes"]);
         assert!(code == 1 && text.contains("changed since"), "{text}");
         assert!(pc.file.exists());
@@ -463,7 +550,7 @@ mod tests {
         let pc = pc(Opined::NotFound);
         let (code, text) = pc.remediate(&[]);
         assert!(code == 0 && text.contains("Nothing is flagged"), "{text}");
-        assert!(pc.remediate(&["recover"]).1.contains("0 repaired"));
+        assert!(pc.remediate(&["recover"]).1.contains("Nothing to repair"));
     }
 
     #[test]
@@ -476,6 +563,12 @@ mod tests {
             assert_eq!(words(name).len(), 1, "{name}");
         }
         assert_eq!(words("aragorn remediate").len(), 2, "not twice");
+        for text in ["--data-dir D remediate", "--data-dir=D remediate purge 1"] {
+            let line = format!("aragorn {text}");
+            assert_eq!(words(&line).len(), line.split(' ').count(), "{line}");
+        }
+        assert_eq!(words("aragorn --data-dir D purge 1")[3], "remediate");
+        assert_eq!(words("aragorn --data-dir").len(), 3, "clap explains it");
         let args = crate::Args::try_parse_from(words("aragorn quarantine 1")).unwrap();
         let crate::Command::Remediate { action } = args.command else {
             panic!("wrong mode");

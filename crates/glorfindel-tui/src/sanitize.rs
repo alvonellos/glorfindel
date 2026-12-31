@@ -54,7 +54,7 @@ pub fn is_deceptive(input: &str) -> bool {
 ///
 /// ```
 /// use glorfindel_tui::sanitize::fit;
-/// assert_eq!(fit("C:/Users/user/Downloads/setup.exe", 20), "C:/Use...s/setup.exe");
+/// assert_eq!(fit("C:/Users/sam/Downloads/setup.exe", 20), "C:/Use...s/setup.exe");
 /// assert_eq!(fit("short", 20), "short");
 /// ```
 pub fn fit(input: &str, width: usize) -> String {

@@ -143,10 +143,7 @@ impl<'a> Engine<'a> {
         {
             return Err(Error::OsSigned(path));
         }
-        let mut name = OsString::from(".");
-        name.push(path.file_name().unwrap_or_default());
-        name.push(format!(".glorfindel-{}", item.id));
-        let staged = path.with_file_name(name);
+        let staged = staged_name(&path, item.id);
         if fs::symlink_metadata(&staged).is_ok() {
             return Err(Error::WouldOverwrite(staged));
         }
@@ -200,8 +197,15 @@ impl<'a> Engine<'a> {
         ok.require(id)?;
         let item = self.expect(id, State::Quarantined)?;
         let sealed = self.vault_entry(&item)?;
-        if fs::symlink_metadata(&item.path).is_ok() {
-            return Err(Error::WouldOverwrite(item.path));
+        if let Ok(there) = fs::symlink_metadata(&item.path) {
+            // A crash right after the last restore leaves the file back in place
+            // with the row not updated. Finish that instead of refusing for good.
+            if !there.is_file() || vault::sha256_file(&item.path)? != item.sha256 {
+                return Err(Error::WouldOverwrite(item.path));
+            }
+            self.store.finish(id, State::Restored, None)?;
+            remove(&sealed)?;
+            return self.log(&item, Action::Restored, "it was already back");
         }
         let parent = item.path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
@@ -209,6 +213,10 @@ impl<'a> Engine<'a> {
         // The row could have been edited: never restore into a protected place.
         self.resolve(&item.path)?;
         self.log(&item, Action::RestoreStart, "")?;
+        // Left by a restore that was cut short. The vault still has the file.
+        if fs::symlink_metadata(&temp).is_ok() {
+            remove(&temp)?;
+        }
         vault::unseal(&sealed, &temp, &item.sha256)?;
         if let Err(e) = publish(&temp, &item.path) {
             let _ = fs::remove_file(&temp);
@@ -240,8 +248,15 @@ impl<'a> Engine<'a> {
             if item.state != State::InProgress {
                 continue;
             }
-            let staged = item.staged_path.clone().unwrap_or_default();
-            let sealed = item.vault_path.clone().unwrap_or_default();
+            // The row could have been edited, so only touch the two files that a
+            // move of this item would have made, and nothing in protected places.
+            let (Ok(path), Ok(sealed)) = (self.resolve(&item.path), self.vault_entry(&item)) else {
+                continue;
+            };
+            let staged = staged_name(&path, item.id);
+            if item.staged_path.as_ref() != Some(&staged) {
+                continue;
+            }
             let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
             let state = if exists(&staged) {
                 // The original still exists: undo, and discard a partial copy.
@@ -312,6 +327,14 @@ impl<'a> Engine<'a> {
         })?;
         Ok(())
     }
+}
+
+/// The name a file has while it is being moved to the vault.
+fn staged_name(path: &Path, id: i64) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".glorfindel-{id}"));
+    path.with_file_name(name)
 }
 
 /// Windows refuses to delete read-only files, so clear the flag first.

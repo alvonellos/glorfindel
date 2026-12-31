@@ -132,6 +132,7 @@ pub fn resolve_pending(
     engine: &Engine,
     limit: usize,
 ) -> glorfindel_core::error::Result<Vec<(String, Report)>> {
+    let now = glorfindel_core::meta::now();
     let mut work: BTreeMap<String, (usize, Hash, Vec<Finding>)> = BTreeMap::new();
     {
         let store = lock(store);
@@ -153,6 +154,8 @@ pub fn resolve_pending(
                         .index
                         .opinions(&sha256)?
                         .iter()
+                        // An answer that has grown old is a question again.
+                        .filter(|opinion| !opinion.is_stale(now))
                         .filter_map(prior)
                         .collect();
                     if engine.would_ask(&hash, FileKind::Executable, &known) {

@@ -25,6 +25,40 @@ pub enum State {
     Malicious,
 }
 
+const DAY: Millis = 24 * 60 * 60 * 1000;
+
+impl State {
+    /// Every state.
+    pub const ALL: [State; 5] = [
+        State::Known,
+        State::NoDetections,
+        State::NotFound,
+        State::Suspicious,
+        State::Malicious,
+    ];
+
+    /// How long an answer counts before the source is asked again.
+    ///
+    /// NOTE(2026-12-31, Claude): new malware is often unknown on its first day
+    /// and detected a few days later, so reassuring answers age quickest. A bad
+    /// verdict is repeated too, since false alarms get corrected. It stays in
+    /// force until a newer answer replaces it.
+    ///
+    /// ```
+    /// use glorfindel_core::verdict::State;
+    /// assert!(State::NotFound.lasts() < State::Known.lasts());
+    /// ```
+    pub fn lasts(self) -> Millis {
+        match self {
+            State::NotFound => DAY,
+            State::Suspicious => 3 * DAY,
+            State::NoDetections => 7 * DAY,
+            State::Malicious => 30 * DAY,
+            State::Known => 90 * DAY,
+        }
+    }
+}
+
 /// One source's opinion about one content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opinion {
@@ -41,6 +75,13 @@ pub struct Opinion {
     pub license: String,
     /// When the source was asked.
     pub checked: Millis,
+}
+
+impl Opinion {
+    /// Whether the source should be asked again by now.
+    pub fn is_stale(&self, now: Millis) -> bool {
+        now.saturating_sub(self.checked) >= self.state.lasts()
+    }
 }
 
 /// The most worrying state among several opinions, or `None` for unknown.

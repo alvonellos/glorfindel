@@ -12,9 +12,7 @@ use glorfindel_core::secrets::Finder;
 use glorfindel_core::store::Store;
 use glorfindel_lookup::config::Config;
 use glorfindel_lookup::core_bridge::{LedgerJournal, resolve_pending};
-#[cfg(feature = "fake-services")]
-use glorfindel_lookup::secrets::SecretError;
-use glorfindel_lookup::secrets::{ApiKey, OsStore, SecretStore};
+use glorfindel_lookup::secrets::{ApiKey, KEYS, SecretStore};
 use glorfindel_lookup::sources::{HashList, Http, VirusTotal};
 use glorfindel_lookup::submit::{self, Consent};
 use glorfindel_lookup::{RequestLog, SourceId, setup};
@@ -26,28 +24,6 @@ pub enum KeyedSource {
     Virustotal,
     /// abuse.ch MalwareBazaar.
     Malwarebazaar,
-}
-
-/// Where `check` finds its keys: this computer's credential store.
-#[cfg(not(feature = "fake-services"))]
-pub const KEYS: OsStore = OsStore;
-
-/// Where `check` finds its keys: a dummy, so that a test never reads a real one.
-#[cfg(feature = "fake-services")]
-pub const KEYS: DummyKeys = DummyKeys;
-
-/// The same made-up key for every source.
-#[cfg(feature = "fake-services")]
-pub struct DummyKeys;
-
-#[cfg(feature = "fake-services")]
-impl SecretStore for DummyKeys {
-    fn get(&self, _: SourceId) -> Result<Option<ApiKey>, SecretError> {
-        ApiKey::new("dummy-key").map(Some)
-    }
-    fn set(&self, _: SourceId, _: &ApiKey) -> Result<(), SecretError> {
-        Ok(())
-    }
 }
 
 fn failed(message: impl std::fmt::Display) -> Error {
@@ -63,7 +39,7 @@ pub fn set_key(source: KeyedSource) -> Result<u8, Error> {
     // Never taken from the command line, so it stays out of shell history.
     let raw = rpassword::prompt_password("API key: ").map_err(failed)?;
     let key = ApiKey::new(&raw).map_err(failed)?;
-    OsStore.set(source, &key).map_err(failed)?;
+    KEYS.set(source, &key).map_err(failed)?;
     Ok(0)
 }
 
@@ -150,6 +126,9 @@ pub fn import_hashes(
 
 /// Upload one file to VirusTotal after the person at the keyboard agrees.
 pub fn upload(store: Store, file: &Path, out: &mut dyn Write) -> Result<io::Result<u8>, Error> {
+    if cfg!(feature = "fake-services") {
+        return Err(failed("this is a test build, which never uploads"));
+    }
     let input = io::stdin();
     // A script or a scheduled job can't consent.
     if !input.is_terminal() {
@@ -157,7 +136,7 @@ pub fn upload(store: Store, file: &Path, out: &mut dyn Write) -> Result<io::Resu
             "upload only works when a person runs it in a terminal",
         ));
     }
-    let key = OsStore
+    let key = KEYS
         .get(SourceId::VirusTotal)
         .map_err(failed)?
         .ok_or_else(|| failed("no API key, run: glorfindel set-key virustotal"))?;
