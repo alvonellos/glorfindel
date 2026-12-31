@@ -642,6 +642,7 @@ dependencies = [
  "futures-util",
  "glorfindel-api",
  "glorfindel-core",
+ "serde_json",
  "sysinfo",
  "tempfile",
  "tokio",
