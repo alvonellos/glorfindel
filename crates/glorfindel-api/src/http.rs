@@ -12,8 +12,8 @@
 //! | PUT | `/v1/quarantine/{id}/selected` `{"on":true}` | `QuarantineItem` |
 //! | POST | `/v1/quarantine/apply` `{"action","ids","confirm":true}` | `[ApplyResult]` |
 //! | GET, PUT | `/v1/checklist`, `/v1/checklist/{id}` `{"on":true}` | ticked ids |
-//! | GET | `/v1/search?q=&limit=&cursor=` | [`SearchPage`] |
-//! | GET | `/v1/hashes/{hex}` | [`HashReport`] |
+//! | GET | `/v1/search?q=&limit=&cursor=` | [`SearchPage`](crate::SearchPage) |
+//! | GET | `/v1/hashes/{hex}` | [`HashReport`](crate::HashReport) |
 //! | GET | `/v1/nodes` | `[NodeStatus]` |
 //! | GET | `/v1/detections` | `[FileRecord]`, at most 500 |
 //! | GET | `/v1/quotas` | `[Quota]` |

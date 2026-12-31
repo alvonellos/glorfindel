@@ -3,7 +3,7 @@
 //! build a fake home directory and run the whole collection against it.
 use crate::report::Report;
 use crate::runner::CommandRunner;
-use crate::{browsers, firewall, power, startup};
+use crate::{browsers, dns, firewall, power, remote, startup};
 use std::path::{Path, PathBuf};
 
 /// Which operating system's locations to read.
@@ -59,6 +59,17 @@ foreach($d in [Environment]::GetFolderPath('Startup'),[Environment]::GetFolderPa
 Try-Do 'scheduled tasks' {Get-ScheduledTask | Where-Object {$_.State -ne 'Disabled'} | ForEach-Object {$t=$_; foreach($a in $t.Actions){if($a.Execute){Add 'scheduled task' ($t.TaskPath+$t.TaskName) ($a.Execute+' '+$a.Arguments)}}}}
 Try-Do 'services' {Get-CimInstance Win32_Service | Where-Object {$_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notmatch '\\Windows\\System32\\svchost\.exe'} | ForEach-Object {Add 'service' $_.Name $_.PathName}}
 Try-Do 'WMI consumers' {foreach($class in 'CommandLineEventConsumer','ActiveScriptEventConsumer'){Get-CimInstance -Namespace root/subscription -ClassName $class | ForEach-Object {Add 'WMI consumer' $_.Name ([string]$_.CommandLineTemplate+[string]$_.ScriptText)}}}
+ConvertTo-Json -InputObject @($out) -Compress"#;
+
+const WINDOWS_DNS: &str = "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-DnsClientServerAddress | Where-Object {$_.ServerAddresses} | ForEach-Object {$a=$_.InterfaceAlias; $_.ServerAddresses | ForEach-Object {[pscustomobject]@{adapter=[string]$a;server=[string]$_}}})";
+
+// Installed programs, running processes and whether Remote Desktop accepts connections.
+const WINDOWS_PRESENT: &str = r#"$ErrorActionPreference='SilentlyContinue'
+$out=@()
+Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object {$_.DisplayName} | ForEach-Object {$out+=[pscustomobject]@{place='installed';name=[string]$_.DisplayName}}
+Get-Process | ForEach-Object {$out+=[pscustomobject]@{place='running';name=[string]$_.ProcessName}}
+if((Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server').fDenyTSConnections -eq 0){$out+=[pscustomobject]@{place='rdp';name='on'}}
+if($out.Count -eq 0){throw 'nothing listed'}
 ConvertTo-Json -InputObject @($out) -Compress"#;
 
 const WINDOWS_PROFILES: &str = "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object {[pscustomobject]@{name=[string]$_.Name;enabled=[string]$_.Enabled;inbound=[string]$_.DefaultInboundAction;outbound=[string]$_.DefaultOutboundAction;logblocked=[string]$_.LogBlocked}})";
@@ -181,6 +192,12 @@ pub fn chromium_roots(roots: &Roots) -> Vec<(&'static str, PathBuf)> {
 pub fn browsers(roots: &Roots, known_bad: &[String], report: &mut Report) {
     let mut seen_any = false;
     for (browser, root) in chromium_roots(roots) {
+        if let Some(json) = read_text(&root.join("Local State"), report) {
+            match browsers::chromium_doh(browser, &json) {
+                Ok(found) => report.extend(found),
+                Err(e) => report.skipped("secure DNS setting", &e),
+            }
+        }
         let mut profiles = vec![root.clone()];
         profiles.extend(list(&root, report).into_iter().filter(|p| {
             let n = name_of(p);
@@ -216,9 +233,20 @@ pub fn browsers(roots: &Roots, known_bad: &[String], report: &mut Report) {
     });
     for dir in list(&firefox, report) {
         let label = format!("Firefox/{}", name_of(&dir));
-        if let Some(prefs) = read_text(&dir.join("prefs.js"), report) {
-            seen_any = true;
-            report.extend(browsers::firefox_settings(&label, &prefs));
+        // user.js overrides prefs.js at every start, which hijackers rely on.
+        for file in ["prefs.js", "user.js"] {
+            if let Some(prefs) = read_text(&dir.join(file), report) {
+                seen_any = true;
+                report.extend(browsers::firefox_settings(&label, &prefs));
+            }
+        }
+        match read(&dir.join("search.json.mozlz4")) {
+            Ok(Some(bytes)) => match browsers::firefox_search(&label, &bytes) {
+                Ok(found) => report.extend(found),
+                Err(e) => report.skipped("Firefox default search engine", &e),
+            },
+            Ok(None) => {}
+            Err(e) => report.skipped("Firefox default search engine", &e),
         }
         if let Some(json) = read_text(&dir.join("extensions.json"), report) {
             match browsers::firefox_extensions(&json) {
@@ -234,15 +262,6 @@ pub fn browsers(roots: &Roots, known_bad: &[String], report: &mut Report) {
     if !seen_any {
         report.skipped("browsers", "no browser profile found for this user");
     }
-    if roots.os == Os::Mac {
-        report.skipped("Safari", "not implemented; check Safari > Settings by hand");
-    }
-    // Known gaps are stated so that a clean report is not over-read.
-    report.skipped(
-        "Firefox default search engine",
-        "stored compressed (search.json.mozlz4)",
-    );
-
     let hosts = roots.system.join(match roots.os {
         Os::Windows => "Windows/System32/drivers/etc/hosts",
         _ => "etc/hosts",
@@ -251,6 +270,109 @@ pub fn browsers(roots: &Roots, known_bad: &[String], report: &mut Report) {
         Some(content) => report.extend(browsers::hosts_file(&content)),
         None => report.skipped("hosts file", "not readable"),
     }
+}
+
+/// Safari keeps its settings behind macOS privacy protection, so ask the system.
+fn safari(runner: &dyn CommandRunner, report: &mut Report) {
+    for point in [
+        "com.apple.Safari.web-extension",
+        "com.apple.Safari.extension",
+        "com.apple.Safari.content-blocker",
+    ] {
+        match runner.run("pluginkit", &["-mAvvv", "-p", point]) {
+            Ok(out) => report.extend(browsers::safari_extensions(&out)),
+            Err(e) => report.skipped("Safari extensions", &e),
+        }
+    }
+    match runner.run("defaults", &["read", "com.apple.Safari", "HomePage"]) {
+        Ok(url) if url.contains("://") && !browsers::is_trusted(url.trim()) => {
+            report.push(
+                crate::report::Finding::new(
+                    "browser",
+                    crate::report::Severity::Warn,
+                    "Safari",
+                    &format!("home page is {}", url.trim()),
+                )
+                .action("Check this setting in Safari and reset it if you did not choose it"),
+            );
+        }
+        Ok(_) => {}
+        Err(_) => report.skipped(
+            "Safari home page",
+            "not readable without Full Disk Access, or never set",
+        ),
+    }
+    report.skipped(
+        "Safari search engine",
+        "check Safari > Settings > Search by hand",
+    );
+}
+
+/// Resolver settings.
+pub fn dns_settings(roots: &Roots, runner: &dyn CommandRunner, report: &mut Report) {
+    let found = match roots.os {
+        Os::Windows => powershell(runner, WINDOWS_DNS).and_then(|j| dns::windows(&j)),
+        Os::Linux => match read(&roots.system.join("etc/resolv.conf")) {
+            Ok(Some(b)) => Ok(dns::resolv_conf(&String::from_utf8_lossy(&b))),
+            Ok(None) => Err("no resolv.conf".into()),
+            Err(e) => Err(e),
+        },
+        Os::Mac => runner
+            .run("scutil", &["--dns"])
+            .map(|out| dns::scutil(&out)),
+    };
+    match found {
+        Ok(found) => report.extend(found),
+        Err(e) => report.skipped("DNS settings", &e),
+    }
+}
+
+/// Remote access tools, from what is installed, running, listening or starting.
+pub fn remote_access(roots: &Roots, runner: &dyn CommandRunner, report: &mut Report) {
+    let mut seen: Vec<remote::Sighting> = Vec::new();
+    // Startup entries and listeners were already collected; reuse them.
+    for f in &report.findings {
+        if f.check == "startup" {
+            let command = f.detail.split("; command: ").last().unwrap_or("");
+            seen.push(("starts".into(), f.subject.clone()));
+            seen.push(("starts".into(), remote::program_of(command).into()));
+        } else if f.check == "firewall" && f.detail.starts_with("listening on") {
+            seen.push(("listening".into(), f.subject.clone()));
+        }
+    }
+    match roots.os {
+        Os::Windows => match powershell(runner, WINDOWS_PRESENT).and_then(|j| startup::rows(&j)) {
+            Ok(rows) => {
+                for row in rows {
+                    let (place, name) =
+                        (startup::field(&row, "place"), startup::field(&row, "name"));
+                    if place == "rdp" {
+                        report.push(
+                            crate::report::Finding::new("remote access", crate::report::Severity::Review, "Remote Desktop", "Windows accepts Remote Desktop connections")
+                                .action("Turn it off in Settings > System > Remote Desktop unless you use it"),
+                        );
+                    } else {
+                        seen.push((place, name));
+                    }
+                }
+            }
+            Err(e) => report.skipped("installed and running remote access tools", &e),
+        },
+        Os::Linux => match runner.run("ps", &["-eo", "comm="]) {
+            Ok(out) => seen.extend(out.lines().map(|l| ("running".into(), l.trim().into()))),
+            Err(e) => report.skipped("running remote access tools", &e),
+        },
+        Os::Mac => {
+            for app in list(&roots.system.join("Applications"), report) {
+                seen.push(("installed".into(), name_of(&app)));
+            }
+            match runner.run("ps", &["-axco", "command="]) {
+                Ok(out) => seen.extend(out.lines().map(|l| ("running".into(), l.trim().into()))),
+                Err(e) => report.skipped("running remote access tools", &e),
+            }
+        }
+    }
+    report.extend(remote::judge(&seen));
 }
 
 /// Runs the startup and scheduled-task checks.
@@ -396,8 +518,14 @@ pub fn all(roots: &Roots, runner: &dyn CommandRunner, known_bad: &[String]) -> R
             "without elevation some scheduled tasks and the firewall log are not visible",
         );
     }
+    if roots.os == Os::Mac {
+        safari(runner, &mut report);
+    }
     startup(roots, runner, &mut report);
     firewall(roots, runner, &mut report);
+    dns_settings(roots, runner, &mut report);
+    // Last, because it reads what the startup and firewall checks found.
+    remote_access(roots, runner, &mut report);
     if roots.os == Os::Windows {
         match power::check(runner) {
             Ok(finding) => report.push(finding),

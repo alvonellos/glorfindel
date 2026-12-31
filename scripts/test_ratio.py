@@ -2,7 +2,7 @@
 """Check that there is at least one line of test for every line of code.
 
 Counts Rust lines that hold more than a comment. Test lines are files in tests/
-folders or named tests.rs, modules marked #[cfg(test)], and examples inside
+folders or named *tests.rs, modules marked #[cfg(test)], and examples inside
 documentation. The rule applies to the workspace as a whole; the table shows
 each crate, to see where tests are thin.
 
@@ -60,7 +60,7 @@ def main() -> int:
         sums = [0, 0]
         for path in crate.rglob("*.rs"):
             parts = path.relative_to(crate).parts
-            found = count(path.read_text(), parts[0] == "tests" or path.name == "tests.rs")
+            found = count(path.read_text(), parts[0] == "tests" or path.name.endswith("tests.rs"))
             sums = [a + b for a, b in zip(sums, found)]
         total = [a + b for a, b in zip(total, sums)]
         print(f"{crate.name:24}{sums[0]:8}{sums[1]:8}{sums[1] / max(sums[0], 1):8.2f}")

@@ -1,37 +1,222 @@
 //! Secret scrubbing. 2026-12-31 (Claude): alvonellos asked that high-entropy secrets stay out of records.
 
-/// Replaces values that look like secrets in free text.
+/// Replaces values that look like secrets in free text. It errs toward hiding:
+/// losing part of a command line costs less than recording a password.
 ///
 /// ```
 /// use glorfindel_checks::redact::redact;
 /// assert_eq!(redact("app --token=abc123 go"), "app --token=<redacted> go");
+/// assert_eq!(redact("app --password \"two words\" go"), "app --password <redacted> go");
 /// assert_eq!(redact("https://u:pw@host/x?k=1"), "https://<redacted>@host/x?<redacted>");
 /// ```
 pub fn redact(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
     let mut hide_next = false;
-    text.split(' ')
-        .map(|word| {
-            if hide_next && !word.is_empty() {
-                hide_next = false;
-                return "<redacted>".to_string();
+    // Set while inside a quoted secret that contains spaces.
+    let mut closing: Option<char> = None;
+    let text: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\r' | '\n') {
+                ' '
+            } else {
+                c
             }
-            let lower = word.to_ascii_lowercase();
-            if is_secret_name(lower.trim_start_matches(['-', '/'])) && !word.contains(['=', ':']) {
-                // "--password hunter2" form: the value is the following word.
-                hide_next = word.starts_with('-') || word.starts_with('/');
-                return word.to_string();
-            }
-            redact_word(word)
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    let lower = text.to_ascii_lowercase();
+    let net_use = lower.contains("net use ") || lower.contains("net.exe use ");
+    let net_user = lower.contains("net user ") || lower.contains("net.exe user ");
+    let mysql = lower.contains("mysql") || lower.contains("mariadb");
+    let sshpass = lower.contains("sshpass");
+    for word in text.split(' ') {
+        if let Some(quote) = closing {
+            if word.contains(quote) {
+                closing = None;
+            }
+            continue;
+        }
+        if word.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if hide_next {
+            // "Authorization: Bearer X": keep the scheme, hide what follows it.
+            if matches!(
+                lower.trim_matches(['"', '\'']),
+                "bearer" | "basic" | "token" | "apikey"
+            ) {
+                out.push(word.to_string());
+                continue;
+            }
+            hide_next = false;
+            closing = open_quote(word);
+            out.push("<redacted>".into());
+            continue;
+        }
+        let name = lower.trim_start_matches(['-', '/', '"', '\'']);
+        if matches!(name, "bearer" | "basic") {
+            hide_next = true;
+            out.push(word.to_string());
+            continue;
+        }
+        let flagged = word.starts_with(['-', '/']) || word.ends_with(':');
+        if flagged
+            && is_secret_name(name.trim_end_matches(':'))
+            && !name.trim_end_matches(':').contains(['=', ':'])
+        {
+            hide_next = true;
+            out.push(word.to_string());
+            continue;
+        }
+        // `net use` takes the password anywhere, so everything that is not plainly
+        // a drive, share or switch is hidden.
+        if net_use
+            && !matches!(lower.as_str(), "net" | "use" | "*")
+            && !word.starts_with(['/', '\\', '"'])
+            && !(word.len() == 2 && word.ends_with(':'))
+            && !lower.ends_with("net.exe")
+        {
+            out.push("<redacted>".into());
+            continue;
+        }
+        // `net user name password`
+        if net_user
+            && out.len() >= 3
+            && out[out.len() - 2].eq_ignore_ascii_case("user")
+            && !word.starts_with('/')
+        {
+            out.push("<redacted>".into());
+            continue;
+        }
+        if mysql && word.len() > 2 && word.starts_with("-p") {
+            out.push("-p<redacted>".into());
+            continue;
+        }
+        if sshpass && word == "-p" {
+            hide_next = true;
+            out.push(word.to_string());
+            continue;
+        }
+        // `curl -u name:password`
+        if out.last().is_some_and(|p| p == "-u" || p == "--user")
+            && let Some((name, _)) = word.split_once(':')
+        {
+            out.push(format!("{name}:<redacted>"));
+            continue;
+        }
+        // Connection strings and URL fragments carry several assignments in one word.
+        if word.contains(';') || word.contains('#') {
+            out.push(redact_parts(word));
+            continue;
+        }
+        if let Some((head, value)) = split_assignment(word)
+            && is_secret_name(
+                &head
+                    .trim_start_matches(['-', '/', '"', '\''])
+                    .to_ascii_lowercase(),
+            )
+        {
+            // The quote may open before the name: "--password=two words"
+            closing = open_quote(value).or_else(|| open_quote(word));
+            out.push(format!(
+                "{head}{}<redacted>",
+                &word[head.len()..head.len() + 1]
+            ));
+            continue;
+        }
+        out.push(redact_word(word));
+    }
+    out.join(" ")
 }
 
-fn is_secret_name(name: &str) -> bool {
+/// Redacts each `name=value` between `;`, `&` and `#` separators.
+fn redact_parts(word: &str) -> String {
+    word.split_inclusive([';', '&', '#'])
+        .map(|part| {
+            let body = part.trim_end_matches([';', '&', '#']);
+            let tail = &part[body.len()..];
+            match split_assignment(body) {
+                Some((head, _)) if is_secret_name(&head.to_ascii_lowercase()) => {
+                    format!("{head}=<redacted>{tail}")
+                }
+                _ => format!("{}{tail}", redact_word(body)),
+            }
+        })
+        .collect()
+}
+
+/// Credentials recognisable by shape: GitHub, Slack, AWS, common API keys and JWTs.
+fn known_token(word: &str) -> bool {
+    let word = word.trim_matches(['"', '\'']);
     [
-        "password", "passwd", "pwd", "token", "secret", "apikey", "api-key", "api_key", "key",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "sk-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
     ]
-    .contains(&name)
+    .iter()
+    .any(|p| word.starts_with(p) && word.len() >= p.len() + 8)
+        || (word.starts_with("eyJ") && word.matches('.').count() == 2)
+}
+
+/// The quote character a value opens without closing.
+fn open_quote(value: &str) -> Option<char> {
+    let first = value.chars().next()?;
+    (matches!(first, '"' | '\'') && !value[1..].contains(first)).then_some(first)
+}
+
+/// `name=value` or `name:value`, ignoring URLs and drive letters.
+fn split_assignment(word: &str) -> Option<(&str, &str)> {
+    if word.contains("://") {
+        return None;
+    }
+    let at = word.find(['=', ':'])?;
+    (at > 1 && at + 1 < word.len()).then(|| (&word[..at], &word[at + 1..]))
+}
+
+/// Matched by substring so that `--client-secret` and `AWS_SECRET_ACCESS_KEY` count.
+fn is_secret_name(name: &str) -> bool {
+    // Words that merely contain "key" or "pass".
+    const HARMLESS: &[&str] = &[
+        "keyfile",
+        "keyboard",
+        "keyring",
+        "keychain",
+        "keystore",
+        "tokenizer",
+        "passive",
+        "bypass",
+        "compass",
+    ];
+    if HARMLESS.iter().any(|h| name.contains(h)) {
+        return false;
+    }
+    [
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "token",
+        "secret",
+        "apikey",
+        "api-key",
+        "api_key",
+        "access_key",
+        "access-key",
+        "authorization",
+        "credential",
+    ]
+    .iter()
+    .any(|k| name.contains(k))
+        || name == "key"
+        || name.ends_with("-key")
+        || name.ends_with("_key")
 }
 
 fn redact_word(word: &str) -> String {
@@ -49,15 +234,7 @@ fn redact_word(word: &str) -> String {
         };
         return format!("{head}{authority}{tail}");
     }
-    if let Some(eq) = word.find(['=', ':']) {
-        let name = word[..eq]
-            .trim_start_matches(['-', '/'])
-            .to_ascii_lowercase();
-        if is_secret_name(&name) && eq + 1 < word.len() {
-            return format!("{}<redacted>", &word[..=eq]);
-        }
-    }
-    if looks_random(word) {
+    if looks_random(word) || known_token(word) {
         return "<redacted>".into();
     }
     word.to_string()
@@ -93,6 +270,8 @@ mod tests {
     fn secret_names_are_exact() {
         assert!(is_secret_name("token"));
         assert!(!is_secret_name("tokenizer"));
+        assert!(is_secret_name("client-secret"));
+        assert!(is_secret_name("aws_secret_access_key"));
         assert!(!is_secret_name("keyfile"));
     }
 }

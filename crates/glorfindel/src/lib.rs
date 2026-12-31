@@ -10,6 +10,7 @@
 mod anchor;
 
 mod check;
+mod checks_cmd;
 mod net;
 
 use check::KeyedSource;
@@ -56,6 +57,10 @@ pub enum Command {
         /// Stop after this many files and continue next time.
         #[arg(long)]
         limit: Option<u64>,
+        /// On Windows, use the High performance power plan while scanning, then
+        /// put the old plan back.
+        #[arg(long)]
+        boost: bool,
     },
     /// Show totals and the last finished scan.
     Status,
@@ -117,6 +122,24 @@ pub enum Command {
     },
     /// Check every record in the ledger.
     Verify,
+    /// Report browsers, startup items, firewall, DNS and remote access tools. Changes nothing.
+    Audit {
+        /// Print every finding as JSON instead of the to-do list.
+        #[arg(long)]
+        json: bool,
+        /// File of extension ids known to be bad, one per line.
+        #[arg(long)]
+        known_bad: Option<PathBuf>,
+    },
+    /// Show how Malwarebytes Browser Guard would be installed by browser policy.
+    BrowserGuard {
+        /// Make the changes. Needs administrator rights on Windows and Linux.
+        #[arg(long, conflicts_with = "undo")]
+        apply: bool,
+        /// Take out what --apply added.
+        #[arg(long)]
+        undo: bool,
+    },
     /// Get a public timestamp for every finished part of the ledger.
     ///
     /// Sends one salted hash per part to OpenTimestamps servers, which put it in
@@ -181,6 +204,12 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             let keys = glorfindel_lookup::secrets::OsStore;
             check::check(store, &folder, limit, &keys, out)?
         }
+        Command::Audit { json, known_bad } => {
+            return checks_cmd::audit(json, known_bad.as_deref(), out);
+        }
+        Command::BrowserGuard { apply, undo } => {
+            return checks_cmd::browser_guard(apply, undo, &folder, out);
+        }
         Command::Verify => {
             let store = open_checked(&folder)?;
             if store.torn() {
@@ -219,6 +248,7 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             full,
             restart,
             limit,
+            boost,
         } => {
             let roots = if paths.is_empty() {
                 scan::whole_computer()?
@@ -235,12 +265,14 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             };
             let live = io::stderr().is_terminal();
             let stop = AtomicBool::new(false);
-            let result = scan::run(&mut store, &config, &options, &stop, &mut |progress| {
-                if live {
-                    let files = progress.files();
-                    let _ = write!(log, "\r{files} files, {} folders ", progress.folders);
-                    let _ = log.flush();
-                }
+            let result = checks_cmd::scanning(boost, &folder, log, |log| {
+                scan::run(&mut store, &config, &options, &stop, &mut |progress| {
+                    if live {
+                        let files = progress.files();
+                        let _ = write!(log, "\r{files} files, {} folders ", progress.folders);
+                        let _ = log.flush();
+                    }
+                })
             })?;
             if live {
                 let _ = writeln!(log);

@@ -15,11 +15,13 @@ workspace = true
 clap.workspace = true
 glorfindel-core.workspace = true
 ureq.workspace = true
+glorfindel-checks = { path = "../glorfindel-checks" }
 glorfindel-lookup = { path = "../glorfindel-lookup" }
+serde_json.workspace = true
 rpassword = "7"
 glorfindel-net = { path = "../glorfindel-net" }
 blake3.workspace = true
-postcard = { version = "1.1", features = ["use-std"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 sysinfo.workspace = true
 
 [dev-dependencies]
