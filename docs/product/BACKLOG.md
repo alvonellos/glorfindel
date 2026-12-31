@@ -48,7 +48,7 @@ Every item also needs: tests (at least one test line per code line), docs, chang
 | Server keeps the full database vs shard it across nodes | Full copy on the server until it no longer fits |
 | Longest uptime leads vs faster computer wins a deadlock | Uptime stands for election, speed breaks ties, the extra vote belongs to one named computer |
 | Auto-tick bad files vs never remove by surprise | Pre-ticked, but nothing moves without confirmation |
-| Glorfindel renamed to aragorn or gollum | One program; the file name sets the mode: glorfindel scans, aragorn fixes, smeagol cleans browsers |
+| Glorfindel renamed for each job | One program; the file name sets the mode it starts in: scan, fix or clean browsers |
 | NSRL shown as "known good" vs NSRL also lists hacking tools | alvonellos keeps hacking tools out of the database; status shows NO DETECTIONS with the check date (CLEAN is an open question for alvonellos) |
 | Five computers are central vs ship soon | 0.1 is one computer; network work continues but does not hold 0.1 |
 | Public database vs VirusTotal terms | No VirusTotal data in anything public |
