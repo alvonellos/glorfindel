@@ -151,7 +151,7 @@ fn restart_of_the_whole_cluster_raises_the_term() {
     sim.run_secs(120);
     assert_eq!(sim.leaders(), [0]);
     assert!(sim.node(0).term() > term);
-    assert_eq!(sim.node(0).boot(), 2);
+    assert!(sim.node(0).boot() > 1_000_000, "never below the clock");
 }
 
 #[test]

@@ -10,6 +10,7 @@
 mod anchor;
 
 mod check;
+mod net;
 
 use check::KeyedSource;
 use clap::{Parser, Subcommand};
@@ -127,6 +128,12 @@ pub enum Command {
         #[arg(long, default_values = anchor::CALENDARS)]
         calendar: Vec<String>,
     },
+    /// Pair this computer with others on the network and share what is known.
+    Net {
+        /// What to do.
+        #[command(subcommand)]
+        command: net::NetCommand,
+    },
     /// Build the search index again from the ledger.
     Rebuild,
     /// Show the settings in use, or write them to a file for editing.
@@ -195,6 +202,7 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             }
             anchor::run(&store.seals(), &calendar, out, log)?
         }
+        Command::Net { command } => return net::run(command, &folder, out, log),
         Command::Rebuild => {
             let store = opened(Store::rebuild(&folder), log)?;
             let count = store.head().count;

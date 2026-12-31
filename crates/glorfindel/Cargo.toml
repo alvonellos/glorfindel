@@ -16,6 +16,10 @@ glorfindel-core.workspace = true
 ureq.workspace = true
 glorfindel-lookup = { path = "../glorfindel-lookup" }
 rpassword = "7"
+glorfindel-net = { path = "../glorfindel-net" }
+blake3.workspace = true
+postcard = { version = "1.1", features = ["use-std"] }
+sysinfo.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

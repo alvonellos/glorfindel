@@ -128,3 +128,72 @@ fn a_leader_that_slept_stops_acting_at_once() {
     sim.run_secs(1);
     assert!(sim.events[0].contains(&Event::LostLeadership));
 }
+
+/// Found by the audit: A and B still hold a three-computer list while C, D and
+/// E hold a five-computer one. Only the old pair may have a server.
+#[test]
+fn a_half_updated_member_list_cannot_create_a_second_server() {
+    let mut old = Sim::new(3, 1);
+    old.run_secs(120);
+    assert_eq!(old.leaders().len(), 1);
+    // C, D and E restart with the new list; A and B are not told.
+    let mut new = Sim::new(5, 2);
+    for i in 0..5 {
+        new.stores[i]
+            .save(&Durable {
+                activated: (i == 2).then(|| old.roster.digest()),
+                ..Durable::default()
+            })
+            .unwrap();
+        new.start(i);
+    }
+    new.group = vec![1, 2, 0, 0, 0];
+    new.run_secs(900);
+    assert!(
+        new.leaders().is_empty(),
+        "three of five, but A and B never switched"
+    );
+    // Once all five have met, the new list works, also without two of them.
+    new.group = vec![0; 5];
+    new.run_secs(200);
+    assert_eq!(new.leaders().len(), 1);
+    new.crash(0);
+    new.crash(1);
+    new.run_secs(300);
+    assert_eq!(new.leaders().len(), 1);
+}
+
+#[test]
+fn a_calm_cached_record_is_checked_again_with_the_others() {
+    let mut sim = cluster(6);
+    sim.announce(0, record(1, Verdict::Unknown));
+    let holder = (1..5)
+        .find(|&i| !sim.node(i).cache().get(&key(1)).is_empty())
+        .unwrap();
+    // Meanwhile the server learns it is malicious, unheard by the holder.
+    sim.group[holder] = 1;
+    sim.announce(0, record(1, Verdict::Malicious));
+    sim.group[holder] = 0;
+    sim.lookup(holder, key(1));
+    sim.run_secs(2);
+    assert!(
+        sim.events[holder]
+            .iter()
+            .any(|e| matches!(e, Event::Found { resolution, .. } if resolution.alarming()))
+    );
+}
+
+#[test]
+fn a_calm_cached_record_is_used_when_nobody_answers() {
+    let mut sim = cluster(7);
+    sim.announce(0, record(1, Verdict::Unknown));
+    sim.group = vec![0, 1, 2, 3, 4];
+    sim.lookup(2, key(1));
+    // Whether or not node 2 holds a shard copy, it ends with an answer.
+    sim.run_secs(3);
+    assert!(
+        sim.events[2]
+            .iter()
+            .any(|e| matches!(e, Event::Found { .. } | Event::Unknown(_)))
+    );
+}

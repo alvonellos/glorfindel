@@ -1,0 +1,229 @@
+//! Tests for `glorfindel net`. NOTE(2026-12-31, Claude for alvonellos): real
+//! commands on real sockets on this machine, with a stand-in for the outside
+//! sources so that no key or internet is needed.
+
+use super::*;
+use clap::Parser;
+
+fn link(port: u16, peers: &[u16]) -> Link {
+    Link {
+        port,
+        find: Find::Broadcast,
+        peer: peers
+            .iter()
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], *p)))
+            .collect(),
+    }
+}
+
+/// A port that was free a moment ago.
+fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn command(command: NetCommand, folder: &Path) -> (Result<u8, Error>, String) {
+    let (mut out, mut log) = (Vec::new(), Vec::new());
+    let code = run(command, folder, &mut out, &mut log);
+    let text = String::from_utf8(out).unwrap() + &String::from_utf8(log).unwrap();
+    (code, text)
+}
+
+fn init(folder: &Path) -> String {
+    let (code, text) = command(
+        NetCommand::Init {
+            name: "desk".into(),
+        },
+        folder,
+    );
+    assert_eq!(code.unwrap(), 0);
+    let code = text.lines().next().unwrap();
+    code.strip_prefix("Invite code: ").unwrap().to_owned()
+}
+
+/// A data folder holding one scanned script.
+fn scanned(folder: &Path) {
+    // Kept apart, because a scan leaves out its own data folder.
+    let scripts = tempfile::tempdir().unwrap();
+    let files = scripts.path();
+    std::fs::write(files.join("run.sh"), "#!/bin/sh\necho hello\n").unwrap();
+    let args = crate::Args::parse_from([
+        "glorfindel".as_ref(),
+        "--data-dir".as_ref(),
+        folder.as_os_str(),
+        "scan".as_ref(),
+        files.as_os_str(),
+    ]);
+    assert_eq!(
+        crate::run(args, &mut Vec::new(), &mut Vec::new()).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn two_computers_pair_with_the_invite_code() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let code = init(first.path());
+    let port = free_port();
+    let path = first.path().to_owned();
+    let host = thread::spawn(move || {
+        command(
+            NetCommand::Invite {
+                link: link(port, &[free_port()]),
+                seconds: 8,
+            },
+            &path,
+        )
+    });
+    let (result, text) = command(
+        NetCommand::Join {
+            code,
+            name: "laptop".into(),
+            link: link(port, &[port]),
+            seconds: 8,
+        },
+        second.path(),
+    );
+    assert_eq!(result.unwrap(), 0, "{text}");
+    assert!(text.contains("Joined a cluster of 2."));
+    let (result, text) = host.join().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(text.contains("Added laptop."), "{text}");
+    let a = Home(first.path().join("net")).roster().unwrap();
+    let b = Home(second.path().join("net")).roster().unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn init_refuses_to_replace_a_cluster_and_bad_codes_are_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    init(folder.path());
+    let (result, _) = command(NetCommand::Init { name: "x".into() }, folder.path());
+    assert!(result.is_err());
+    let join = NetCommand::Join {
+        code: "nonsense".into(),
+        name: "x".into(),
+        link: link(1, &[1]),
+        seconds: 0,
+    };
+    assert!(command(join, folder.path()).0.is_err());
+}
+
+#[test]
+fn inviting_or_joining_with_nobody_there_ends_with_exit_code_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let code = init(folder.path());
+    let invite = NetCommand::Invite {
+        link: link(free_port(), &[free_port()]),
+        seconds: 1,
+    };
+    assert_eq!(command(invite, folder.path()).0.unwrap(), 1);
+    let other = tempfile::tempdir().unwrap();
+    let join = NetCommand::Join {
+        code,
+        name: "x".into(),
+        link: link(free_port(), &[free_port()]),
+        seconds: 1,
+    };
+    assert_eq!(command(join, other.path()).0.unwrap(), 1);
+}
+
+#[test]
+fn damaged_membership_files_are_reported() {
+    let folder = tempfile::tempdir().unwrap();
+    init(folder.path());
+    let home = Home(folder.path().join("net"));
+    for name in ["identity", "roster", "invite"] {
+        home.write(name, b"junk").unwrap();
+    }
+    assert!(home.identity().is_err());
+    assert!(home.roster().is_err());
+    assert!(home.invite().is_err());
+}
+
+#[test]
+fn a_lone_leader_asks_about_scanned_programs_and_records_alarms() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    init(folder.path());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let judge: Judge = Arc::new(move |record| {
+        seen.lock().unwrap().push(record.sha256);
+        Ok(Verdict::Malicious)
+    });
+    let options = Options {
+        link: link(free_port(), &[free_port()]),
+        seconds: Some(8),
+        snmp: Some((([127, 0, 0, 1], free_port()).into(), "c".into())),
+        quick: true,
+    };
+    let (mut out, mut log) = (Vec::new(), Vec::new());
+    let home = Home(folder.path().join("net"));
+    take_part(
+        &home,
+        folder.path(),
+        options,
+        Some(judge),
+        &mut out,
+        &mut log,
+    )
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("now the server"), "{out}");
+    assert!(out.contains("alone"), "{out}");
+    assert_eq!(asked.lock().unwrap().len(), 1, "asked once, not again");
+    // The alarm reached the ledger.
+    let store = Store::open(folder.path()).unwrap();
+    let sha256 = hex(&asked.lock().unwrap()[0]);
+    let opinions = store.index.opinions(&sha256).unwrap();
+    assert!(opinions.iter().any(|o| o.state == State::Malicious));
+}
+
+#[test]
+fn the_index_answers_only_for_judged_files() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    let record = waiting(folder.path()).remove(0);
+    let alarms = Rc::new(RefCell::new(Vec::new()));
+    let mut cache = IndexCache {
+        folder: folder.path().to_owned(),
+        heard: MemCache::default(),
+        alarms: alarms.clone(),
+    };
+    assert!(
+        cache.get(&record.key).is_empty(),
+        "unjudged is still asked about"
+    );
+    let bad = Record {
+        verdict: Verdict::Suspicious,
+        ..record.clone()
+    };
+    cache.put(bad.clone());
+    assert_eq!(cache.get(&record.key), [bad]);
+    let waiting = std::mem::take(&mut *alarms.borrow_mut());
+    // While a scan holds the lock the alarm is kept for later.
+    let lock = Store::open(folder.path()).unwrap();
+    let waiting = keep_alarms(folder.path(), waiting);
+    assert_eq!(waiting.len(), 1);
+    drop(lock);
+    assert!(keep_alarms(folder.path(), waiting).is_empty());
+    assert_eq!(
+        cache.indexed(&record.key).unwrap()[0].verdict,
+        Verdict::Suspicious
+    );
+}
+
+#[test]
+fn hex_round_trips_and_no_source_means_clean() {
+    assert_eq!(unhex(&hex(&[0xAB; 32])), Some([0xAB; 32]));
+    assert_eq!(unhex("zz"), None);
+    assert_eq!(unhex(&"é".repeat(32)), None);
+    for state in [State::Known, State::NoDetections, State::NotFound] {
+        assert_eq!(verdict(state), Verdict::Unknown);
+    }
+    assert!(speed() > 0);
+}
