@@ -12,7 +12,9 @@
 //! <- {"event":{"type":"scan",…}}
 //! ```
 //! Operations: `auth`, `start_scan`, `list_scans`, `get_scan`, `cancel_scan`,
-//! `search`, `lookup_hash`, `nodes`, `detections`, `quotas`, `subscribe`.
+//! `search`, `lookup_hash`, `nodes`, `detections`, `quotas`, `pause_scan`,
+//! `resume_scan`, `quarantine_items`, `tick_item`, `apply`, `checklist`,
+//! `tick_checklist`, `subscribe`.
 // 2026-12-31 Claude: one writer task per connection keeps lines whole when
 // replies and events arrive together.
 use std::{collections::VecDeque, io, sync::Arc, time::Duration};
@@ -27,7 +29,9 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ApiError, Backend, ErrorCode, Event, ScanRequest, SearchQuery, Token, ops};
+use crate::{
+    ApiError, ApplyRequest, Backend, ErrorCode, Event, ScanRequest, SearchQuery, Token, ops,
+};
 
 /// Longest accepted line, in bytes.
 pub const MAX_LINE: usize = 512 * 1024;
@@ -54,6 +58,13 @@ enum Op {
     Nodes,
     Detections,
     Quotas,
+    PauseScan { id: u64 },
+    ResumeScan { id: u64 },
+    QuarantineItems,
+    TickItem { id: i64, on: bool },
+    Apply(ApplyRequest),
+    Checklist,
+    TickChecklist { id: String, on: bool },
     Subscribe,
 }
 
@@ -146,6 +157,13 @@ async fn run(backend: &dyn Backend, op: Op) -> Result<Value, ApiError> {
         Op::Nodes => to_value(backend.nodes().await?),
         Op::Detections => to_value(backend.detections(SearchQuery::MAX_LIMIT).await?),
         Op::Quotas => to_value(backend.quotas().await?),
+        Op::PauseScan { id } => to_value(backend.pause_scan(id).await?),
+        Op::ResumeScan { id } => to_value(backend.resume_scan(id).await?),
+        Op::QuarantineItems => to_value(backend.quarantine_items().await?),
+        Op::TickItem { id, on } => to_value(backend.tick_item(id, on).await?),
+        Op::Apply(r) => to_value(ops::apply(backend, r).await?),
+        Op::Checklist => to_value(backend.checklist().await?),
+        Op::TickChecklist { id, on } => to_value(ops::tick_checklist(backend, id, on).await?),
     }
 }
 
@@ -307,6 +325,13 @@ mod tests {
             r#"{"op":"nodes"}"#,
             r#"{"op":"detections"}"#,
             r#"{"op":"quotas"}"#,
+            r#"{"op":"pause_scan","params":{"id":1}}"#,
+            r#"{"op":"resume_scan","params":{"id":1}}"#,
+            r#"{"op":"quarantine_items"}"#,
+            r#"{"op":"tick_item","params":{"id":1,"on":true}}"#,
+            r#"{"op":"apply","params":{"action":"restore","ids":[1],"confirm":true}}"#,
+            r#"{"op":"checklist"}"#,
+            r#"{"op":"tick_checklist","params":{"id":"a","on":false}}"#,
             r#"{"op":"subscribe"}"#,
         ] {
             assert!(parse(line.as_bytes()).1.is_ok(), "{line}");

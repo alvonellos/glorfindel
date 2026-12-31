@@ -16,11 +16,12 @@ async-trait = "0.1"
 clap.workspace = true
 glorfindel-api = { path = "../glorfindel-api" }
 glorfindel-core.workspace = true
+glorfindel-quarantine = { path = "../glorfindel-quarantine" }
+serde_json.workspace = true
 sysinfo.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }
 
 [dev-dependencies]
 futures-util = "0.3"
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["full"] }

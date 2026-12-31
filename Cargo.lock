@@ -1553,6 +1553,7 @@ dependencies = [
  "futures-util",
  "glorfindel-api",
  "glorfindel-core",
+ "glorfindel-quarantine",
  "serde_json",
  "sysinfo",
  "tempfile",
