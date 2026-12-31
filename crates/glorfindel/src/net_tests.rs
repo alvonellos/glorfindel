@@ -187,7 +187,7 @@ fn a_lone_leader_asks_about_scanned_programs_and_records_alarms() {
 fn the_index_answers_only_for_judged_files() {
     let folder = tempfile::tempdir().unwrap();
     scanned(folder.path());
-    let record = waiting(folder.path()).remove(0);
+    let record = waiting(folder.path(), &BTreeSet::new()).remove(0);
     let alarms = Rc::new(RefCell::new(Vec::new()));
     let mut cache = IndexCache {
         folder: folder.path().to_owned(),
@@ -240,7 +240,7 @@ fn the_real_judge_uses_the_local_lists_and_records_the_answer() {
     let folder = tempfile::tempdir().unwrap();
     scanned(folder.path());
     offline(folder.path());
-    let record = waiting(folder.path()).remove(0);
+    let record = waiting(folder.path(), &BTreeSet::new()).remove(0);
     let judge = sources(folder.path().to_owned());
     assert_eq!(judge(&record), Ok(Verdict::Unknown));
 
@@ -259,19 +259,19 @@ fn the_real_judge_uses_the_local_lists_and_records_the_answer() {
 fn the_real_judge_reports_broken_settings() {
     let folder = tempfile::tempdir().unwrap();
     scanned(folder.path());
-    let record = waiting(folder.path()).remove(0);
+    let record = waiting(folder.path(), &BTreeSet::new()).remove(0);
     std::fs::write(folder.path().join("lookup.toml"), "not settings").unwrap();
     assert!(sources(folder.path().to_owned())(&record).is_err());
 }
 
 /// Runs a lone computer whose lookups go through `judge`; returns its log.
-fn run_alone(judge: Judge) -> String {
+fn run_alone(judge: Judge, seconds: u64) -> String {
     let folder = tempfile::tempdir().unwrap();
     scanned(folder.path());
     init(folder.path());
     let options = Options {
         link: link(free_port(), &[free_port()]),
-        seconds: Some(6),
+        seconds: Some(seconds),
         snmp: None,
         quick: true,
     };
@@ -291,13 +291,13 @@ fn run_alone(judge: Judge) -> String {
 
 #[test]
 fn a_failed_lookup_is_logged_and_the_computer_carries_on() {
-    let log = run_alone(Arc::new(|_| Err("no answer".into())));
-    assert!(log.contains("Lookup failed: no answer"), "{log}");
+    let log = run_alone(Arc::new(|_| Err("no answer".into())), 6);
+    assert!(log.contains("trying again later: no answer"), "{log}");
 }
 
 #[test]
 fn a_crashed_lookup_is_logged_and_the_computer_carries_on() {
-    let log = run_alone(Arc::new(|_| panic!("deliberate, from a test")));
+    let log = run_alone(Arc::new(|_| panic!("deliberate, from a test")), 6);
     assert!(log.contains("Lookup stopped unexpectedly"), "{log}");
 }
 
@@ -354,4 +354,66 @@ fn adding_two_computers_says_how_to_share_the_final_list() {
     assert!(text.contains("Run `net join` again"), "{text}");
     let members = Home(first.path().join("net")).roster().unwrap();
     assert_eq!(members.members().len(), 3);
+}
+
+// The tests below: 2026-12-31, Claude, from the code review of pull request 7.
+
+#[test]
+fn a_failed_lookup_is_tried_again() {
+    let calls = Arc::new(Mutex::new(0));
+    let count = calls.clone();
+    let judge: Judge = Arc::new(move |_| {
+        let mut calls = count.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            return Err("busy".into());
+        }
+        Ok(Verdict::Malicious)
+    });
+    // The second try also waits for the gap between requests, 17.5 seconds.
+    let log = run_alone(judge, 28);
+    assert!(log.contains("trying again later: busy"), "{log}");
+    assert_eq!(*calls.lock().unwrap(), 2, "again, and then no more: {log}");
+}
+
+#[test]
+fn files_already_asked_about_do_not_hide_the_rest() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    let all = waiting(folder.path(), &BTreeSet::new());
+    let first = all[0].sha256;
+    let rest = waiting(folder.path(), &BTreeSet::from([first]));
+    assert_eq!(rest.len(), all.len() - 1);
+    assert!(rest.iter().all(|r| r.sha256 != first));
+}
+
+#[test]
+fn a_restart_does_not_push_old_requests_into_the_future() {
+    use glorfindel_net::config::QuotaLimits;
+    use glorfindel_net::store::{Durable, StateStore};
+    let folder = tempfile::tempdir().unwrap();
+    init(folder.path());
+    let state = folder.path().join("net").join("state");
+    let limits = QuotaLimits::default();
+    let id = Home(folder.path().join("net")).identity().unwrap().id();
+    let mut saved = Durable::default();
+    // Long enough ago to matter only for the daily limit.
+    let hour_ago = unix_ms() - 3_600_000;
+    saved.quota.reserve([1; 16], id, hour_ago, &limits).unwrap();
+    FileStore::new(state.clone()).save(&saved).unwrap();
+    let (code, text) = command(
+        NetCommand::Run {
+            link: link(free_port(), &[free_port()]),
+            seconds: Some(3),
+            check: false,
+            snmp: None,
+            snmp_community: None,
+            quick: true,
+        },
+        folder.path(),
+    );
+    assert_eq!(code.unwrap(), 0, "{text}");
+    let after = FileStore::new(state).load().unwrap();
+    assert_eq!(after.quota.len(), 1);
+    assert_eq!(after.quota.wait_ms(unix_ms(), &limits), 0);
 }
