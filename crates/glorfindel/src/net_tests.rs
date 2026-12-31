@@ -227,3 +227,76 @@ fn hex_round_trips_and_no_source_means_clean() {
     }
     assert!(speed() > 0);
 }
+
+/// Every outside source off, so that nothing leaves this computer.
+fn offline(folder: &Path) {
+    let off = "enabled = false\nlimit = { per_minute = 1, per_day = 1 }\n";
+    let settings = format!("[virustotal]\n{off}[circl]\n{off}[malwarebazaar]\n{off}");
+    std::fs::write(folder.join("lookup.toml"), settings).unwrap();
+}
+
+#[test]
+fn the_real_judge_uses_the_local_lists_and_records_the_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    offline(folder.path());
+    let record = waiting(folder.path()).remove(0);
+    let judge = sources(folder.path().to_owned());
+    assert_eq!(judge(&record), Ok(Verdict::Unknown));
+
+    let list = folder.path().join("bad.txt");
+    std::fs::write(&list, hex(&record.sha256)).unwrap();
+    crate::check::import_hashes(folder.path(), &list, "mine", &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(judge(&record), Ok(Verdict::Malicious));
+    let store = Store::open(folder.path()).unwrap();
+    let opinions = store.index.opinions(&hex(&record.sha256)).unwrap();
+    assert!(opinions.iter().any(|o| o.state == State::Malicious));
+}
+
+#[test]
+fn the_real_judge_reports_broken_settings() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    let record = waiting(folder.path()).remove(0);
+    std::fs::write(folder.path().join("lookup.toml"), "not settings").unwrap();
+    assert!(sources(folder.path().to_owned())(&record).is_err());
+}
+
+/// Runs a lone computer whose lookups go through `judge`; returns its log.
+fn run_alone(judge: Judge) -> String {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    init(folder.path());
+    let options = Options {
+        link: link(free_port(), &[free_port()]),
+        seconds: Some(6),
+        snmp: None,
+        quick: true,
+    };
+    let (mut out, mut log) = (Vec::new(), Vec::new());
+    let home = Home(folder.path().join("net"));
+    take_part(
+        &home,
+        folder.path(),
+        options,
+        Some(judge),
+        &mut out,
+        &mut log,
+    )
+    .unwrap();
+    String::from_utf8(log).unwrap()
+}
+
+#[test]
+fn a_failed_lookup_is_logged_and_the_computer_carries_on() {
+    let log = run_alone(Arc::new(|_| Err("no answer".into())));
+    assert!(log.contains("Lookup failed: no answer"), "{log}");
+}
+
+#[test]
+fn a_crashed_lookup_is_logged_and_the_computer_carries_on() {
+    let log = run_alone(Arc::new(|_| panic!("deliberate, from a test")));
+    assert!(log.contains("Lookup stopped unexpectedly"), "{log}");
+}
