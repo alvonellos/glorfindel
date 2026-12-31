@@ -39,10 +39,24 @@ fn setup(body: &str) -> (tempfile::TempDir, PathBuf, Destination) {
     (dir, db, to)
 }
 
+/// A test starting a program at this moment can hold the new script open for a
+/// few milliseconds, and Linux then refuses to run it. Try again if so.
+fn send(db: &Path, to: &Destination) -> Result<Receipt, Error> {
+    for _ in 0..50 {
+        match export(db, "a.db", to) {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+    panic!("the script stayed busy")
+}
+
 #[test]
 fn a_failing_server_reports_its_message() {
     let (_d, db, to) = setup("echo 'Permission denied' >&2; exit 255");
-    let err = export(&db, "a.db", &to).unwrap_err();
+    let err = send(&db, &to).unwrap_err();
     assert!(err.to_string().contains("Permission denied"), "{err}");
 }
 
@@ -55,14 +69,14 @@ fn real_server_receives_verified_files_and_is_not_overwritten() {
     let real = "cat >\"$0.batch\"; cd \"$(dirname \"$0\")/remote\" && \
                 exec /usr/bin/sftp -D /usr/lib/openssh/sftp-server -b \"$0.batch\"";
     let (dir, db, to) = setup(real);
-    let receipt = export(&db, "a.db", &to).unwrap();
+    let receipt = send(&db, &to).unwrap();
     let remote = dir.path().join("remote");
     assert_eq!(
         fs::read_to_string(remote.join("a.db.sha256")).unwrap(),
         format!("{}  a.db\n", receipt.sha256)
     );
     assert_eq!(fs::read_dir(&remote).unwrap().count(), 2);
-    assert!(matches!(export(&db, "a.db", &to), Err(Error::Exists(_))));
+    assert!(matches!(send(&db, &to), Err(Error::Exists(_))));
 }
 
 /// A shell stand-in that understands just the batch commands we send. It lets
@@ -93,7 +107,7 @@ fn remote_names(dir: &Path) -> Vec<String> {
 #[test]
 fn emulated_upload_publishes_both_files() {
     let (dir, db, to) = setup(EMULATOR);
-    export(&db, "a.db", &to).unwrap();
+    send(&db, &to).unwrap();
     assert_eq!(remote_names(dir.path()), ["a.db", "a.db.sha256"]);
 }
 
@@ -101,7 +115,7 @@ fn emulated_upload_publishes_both_files() {
 fn a_corrupted_round_trip_is_removed_and_never_published() {
     let (dir, db, to) = setup(EMULATOR);
     fs::write(dir.path().join("sftp.corrupt"), b"").unwrap();
-    assert!(matches!(export(&db, "a.db", &to), Err(Error::Mismatch(_))));
+    assert!(matches!(send(&db, &to), Err(Error::Mismatch(_))));
     assert!(remote_names(dir.path()).is_empty());
 }
 
@@ -110,6 +124,6 @@ fn an_existing_checksum_alone_also_blocks_the_export() {
     let (dir, db, to) = setup(EMULATOR);
     let old = dir.path().join("remote/a.db.sha256");
     fs::write(&old, b"old").unwrap();
-    assert!(matches!(export(&db, "a.db", &to), Err(Error::Exists(_))));
+    assert!(matches!(send(&db, &to), Err(Error::Exists(_))));
     assert_eq!(fs::read(old).unwrap(), b"old");
 }
