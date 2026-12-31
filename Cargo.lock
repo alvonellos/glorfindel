@@ -1561,6 +1561,7 @@ dependencies = [
  "glorfindel-api",
  "glorfindel-core",
  "glorfindel-quarantine",
+ "rusqlite",
  "serde_json",
  "sysinfo",
  "tempfile",
