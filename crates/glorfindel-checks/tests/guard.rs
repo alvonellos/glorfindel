@@ -115,7 +115,10 @@ fn a_policy_somebody_else_set_is_never_removed() {
     std::fs::write(path_of(&targets, "Chrome"), "{}").unwrap();
     let lines = undo(&Fake::default(), &targets, &journal).unwrap();
     assert!(lines.iter().any(|l| l.contains("left alone")), "{lines:?}");
-    assert_eq!(std::fs::read_to_string(&journal).unwrap(), "Chrome\n");
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        format!("Chrome\t{}\n", path_of(&targets, "Chrome").display())
+    );
 }
 
 #[test]
@@ -221,4 +224,67 @@ fn a_refused_registry_write_is_reported_and_not_journalled() {
     let report = apply(&fake, &plan(&r), &journal).unwrap();
     assert!(report.iter().take(4).all(|(_, o)| o.is_err()));
     assert!(!journal.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_is_not_written_through() {
+    let (r, journal) = roots(Os::Linux, "linkdir");
+    let elsewhere = r.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(r.system.join("etc")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, r.system.join("etc/chromium")).unwrap();
+    let report = apply(&Fake::default(), &plan(&r), &journal).unwrap();
+    assert!(
+        report.iter().any(|(n, o)| *n == "Chromium" && o.is_err()),
+        "{report:?}"
+    );
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn a_failed_registry_query_keeps_the_journal() {
+    let (r, journal) = roots(Os::Windows, "query-fails");
+    let targets: Vec<Target> = plan(&r)
+        .into_iter()
+        .filter(|t| t.name == "Chrome")
+        .collect();
+    apply(&Fake::new(&[("reg add", Ok(""))]), &targets, &journal).unwrap();
+    let lines = undo(
+        &Fake::new(&[("reg query", Err("Access is denied"))]),
+        &targets,
+        &journal,
+    )
+    .unwrap();
+    assert!(lines[0].contains("denied"), "{lines:?}");
+    assert!(journal.exists());
+}
+
+#[test]
+fn a_changed_firefox_entry_is_kept() {
+    let (r, journal) = roots(Os::Linux, "ff-changed");
+    let targets = plan(&r);
+    apply(&Fake::default(), &targets, &journal).unwrap();
+    let path = path_of(&targets, "Firefox");
+    let theirs = format!(
+        r#"{{"policies":{{"ExtensionSettings":{{"{FIREFOX_ID}":{{"installation_mode":"blocked"}}}}}}}}"#
+    );
+    std::fs::write(path, &theirs).unwrap();
+    undo(&Fake::default(), &targets, &journal).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), theirs);
+}
+
+#[test]
+fn undo_as_a_different_user_does_not_claim_success() {
+    let (mut r, journal) = roots(Os::Mac, "other-home");
+    apply(&Fake::default(), &plan(&r), &journal).unwrap();
+    r.home = r.home.with_file_name("root-home");
+    let lines = undo(&Fake::default(), &plan(&r), &journal).unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("as the user who applied it")),
+        "{lines:?}"
+    );
+    assert!(journal.exists());
 }

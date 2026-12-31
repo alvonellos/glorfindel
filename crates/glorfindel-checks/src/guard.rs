@@ -9,7 +9,7 @@
 use crate::collect::{Os, Roots};
 use crate::runner::CommandRunner;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Chrome Web Store id (also used by Brave).
@@ -126,7 +126,7 @@ pub fn plan(roots: &Roots) -> Vec<Target> {
                     key: r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install".into(),
                     data: FIREFOX_URL.into(),
                 },
-                note: "installs at the next start",
+                note: "installs at the next start; after --undo, remove it in Firefox's add-ons page",
             },
             opera,
         ],
@@ -202,14 +202,21 @@ pub enum Outcome {
 }
 
 /// Values of one policy key as `(name, data)`. A missing key is empty.
-fn registry_values(runner: &dyn CommandRunner, key: &str) -> Vec<(String, String)> {
-    let out = runner.run("reg", &["query", key]).unwrap_or_default();
-    out.lines()
+fn registry_values(runner: &dyn CommandRunner, key: &str) -> Result<Vec<(String, String)>, String> {
+    let out = match runner.run("reg", &["query", key]) {
+        Ok(out) => out,
+        // reg.exe's message for a key that does not exist. In other languages the
+        // message differs, and the safe outcome is an error that keeps the journal.
+        Err(e) if e.contains("unable to find") => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(out
+        .lines()
         .filter_map(|line| {
             let (name, data) = line.trim().split_once("REG_SZ")?;
             Some((name.trim().to_string(), data.trim().to_string()))
         })
-        .collect()
+        .collect())
 }
 
 /// Refuses links, so an administrator run cannot be steered into another file.
@@ -224,6 +231,22 @@ fn existing(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// A linked folder could send an administrator's write somewhere else. Links
+/// directly under the root (`/etc`, `/var` on macOS) belong to the system.
+fn refuse_linked_folders(path: &Path) -> Result<(), String> {
+    for folder in path.ancestors().skip(1) {
+        if folder.components().count() > 2
+            && std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_symlink())
+        {
+            return Err(format!(
+                "{} is a link; not writing through it",
+                folder.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Writes through a temporary file so a browser never reads half a policy.
 fn write(path: &Path, content: &str) -> Result<(), String> {
     let fail = |e: std::io::Error| {
@@ -232,12 +255,27 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
             path.display()
         )
     };
+    refuse_linked_folders(path)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temp, content).map_err(fail)?;
+    let nanos = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |d| d.subsec_nanos());
+    let temp = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+    // `create_new` fails on anything already there, including a planted link.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(fail)?;
+    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(fail)?;
+    drop(file);
     std::fs::rename(&temp, path).map_err(fail)
+}
+
+fn firefox_entry() -> Value {
+    json!({ "installation_mode": "force_installed", "install_url": FIREFOX_URL })
 }
 
 fn parse_policies(path: &Path, text: &str) -> Result<Value, String> {
@@ -263,7 +301,8 @@ fn apply_one(runner: &dyn CommandRunner, target: &Target) -> Result<Outcome, Str
     match &target.method {
         Method::Manual(how) => Ok(Outcome::Manual((*how).into())),
         Method::Registry { key, data } => {
-            let values = registry_values(runner, key);
+            // When adding, an unreadable key is safe: `reg add` will not overwrite.
+            let values = registry_values(runner, key).unwrap_or_default();
             if values.iter().any(|(_, d)| d == data) {
                 return Ok(Outcome::AlreadyThere);
             }
@@ -321,10 +360,7 @@ fn apply_one(runner: &dyn CommandRunner, target: &Target) -> Result<Outcome, Str
             if settings.contains_key(FIREFOX_ID) {
                 return Ok(Outcome::AlreadyThere);
             }
-            settings.insert(
-                FIREFOX_ID.into(),
-                json!({ "installation_mode": "force_installed", "install_url": FIREFOX_URL }),
-            );
+            settings.insert(FIREFOX_ID.into(), firefox_entry());
             write(path, &format!("{root:#}\n"))?;
             Ok(Outcome::Added)
         }
@@ -335,7 +371,7 @@ fn undo_one(runner: &dyn CommandRunner, target: &Target) -> Result<(), String> {
     match &target.method {
         Method::Manual(_) => Ok(()),
         Method::Registry { key, data } => {
-            for (name, value) in registry_values(runner, key) {
+            for (name, value) in registry_values(runner, key)? {
                 if &value == data {
                     runner.run("reg", &["delete", key, "/v", &name, "/f"])?;
                 }
@@ -361,30 +397,53 @@ fn undo_one(runner: &dyn CommandRunner, target: &Target) -> Result<(), String> {
                 .pointer_mut("/policies/ExtensionSettings")
                 .and_then(Value::as_object_mut)
             {
-                settings.remove(FIREFOX_ID);
+                match settings.get(FIREFOX_ID) {
+                    Some(current) if *current == firefox_entry() => {
+                        settings.remove(FIREFOX_ID);
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "{}: entry was changed by someone else, left alone",
+                            path.display()
+                        ));
+                    }
+                    None => return Ok(()),
+                }
             }
             write(path, &format!("{root:#}\n"))
         }
     }
 }
 
-fn load(journal: &Path) -> BTreeSet<String> {
+/// Where a target writes, so that undo run as another user notices.
+fn location(target: &Target) -> String {
+    match &target.method {
+        Method::Registry { key, .. } => key.clone(),
+        Method::OwnFile { path, .. } | Method::FirefoxPolicy { path } => path.display().to_string(),
+        Method::Manual(_) => String::new(),
+    }
+}
+
+/// Target name to location.
+type Journal = BTreeMap<String, String>;
+
+fn load(journal: &Path) -> Journal {
     std::fs::read_to_string(journal)
         .unwrap_or_default()
         .lines()
-        .map(String::from)
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(name, place)| (name.to_string(), place.to_string()))
         .collect()
 }
 
-fn save(journal: &Path, names: &BTreeSet<String>) -> Result<(), String> {
-    if names.is_empty() {
+fn save(journal: &Path, added: &Journal) -> Result<(), String> {
+    if added.is_empty() {
         let _ = std::fs::remove_file(journal);
         return Ok(());
     }
-    let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+    let text: String = added.iter().map(|(n, p)| format!("{n}\t{p}\n")).collect();
     write(journal, &text)
 }
-
 /// Result for one browser.
 pub type Report = Vec<(&'static str, Result<Outcome, String>)>;
 
@@ -399,7 +458,10 @@ pub fn apply(
     let mut added = load(journal);
     let mut report = Vec::new();
     for target in targets {
-        let fresh = added.insert(target.name.into());
+        let fresh = !added.contains_key(target.name);
+        if fresh {
+            added.insert(target.name.into(), location(target));
+        }
         save(journal, &added)?;
         let outcome = apply_one(runner, target);
         if fresh && outcome != Ok(Outcome::Added) {
@@ -420,7 +482,14 @@ pub fn undo(
     let mut added = load(journal);
     let mut lines = Vec::new();
     for target in targets {
-        if added.contains(target.name) {
+        if let Some(place) = added.get(target.name) {
+            if *place != location(target) {
+                lines.push(format!(
+                    "{}: was added at {place}; run --undo as the user who applied it",
+                    target.name
+                ));
+                continue;
+            }
             match undo_one(runner, target) {
                 Ok(()) => {
                     added.remove(target.name);

@@ -164,3 +164,25 @@ fn quoted_passwords_with_spaces_leave_nothing_behind() {
         assert!(redact(input).ends_with(" b"), "{}", redact(input));
     }
 }
+
+#[test]
+fn second_review_leaks_stay_fixed() {
+    for (input, secret) in [
+        (r"net use z: \\s\sh hunter2 /user:bob", "hunter2"),
+        ("curl -u admin:hunter2 https://h.test", "hunter2"),
+        ("mysql -uroot -phunter2 db", "hunter2"),
+        ("sshpass -p hunter2 ssh h", "hunter2"),
+        ("curl -H Authorization: token zz81hunter", "zz81hunter"),
+        ("git clone ghp_abcdefgh12345678", "ghp_abc"),
+        ("app eyJhbGci.eyJzdWIi.c2lnbmF0", "eyJzdWIi"),
+        ("app Server=x;Password=hunter2;Timeout=1", "hunter2"),
+        (
+            "open https://h.test/cb#access_token=zz81hunter",
+            "zz81hunter",
+        ),
+        ("app\t--password\thunter2", "hunter2"),
+        (r#"app "--password=two words" x"#, "words"),
+    ] {
+        gone(input, secret);
+    }
+}
