@@ -390,6 +390,31 @@ impl Index {
         Ok(())
     }
 
+    /// Call `visit` with every recorded path that starts with `prefix`, in order,
+    /// and its SHA-256. Unreadable files have none.
+    pub fn each_file(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        // Starting at the prefix lets SQLite use the path's own index, so that
+        // one folder of a full disk is quick to go through.
+        let mut statement = self.db.prepare(
+            "SELECT f.path, c.sha256 FROM file f LEFT JOIN content c ON c.id = f.content
+             WHERE f.path >= ?1 ORDER BY f.path",
+        )?;
+        let mut rows = statement.query([prefix])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if !path.starts_with(prefix) {
+                break;
+            }
+            let sha256: Option<Vec<u8>> = row.get(1)?;
+            visit(&path, sha256.as_deref())?;
+        }
+        Ok(())
+    }
+
     /// The number of files and the Merkle root over every path and its SHA-256.
     /// Unreadable files are included as unreadable, so they can't vanish quietly.
     pub fn merkle_root(&self) -> Result<(u64, String)> {

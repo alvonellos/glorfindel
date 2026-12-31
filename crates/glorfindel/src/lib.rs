@@ -10,6 +10,7 @@
 mod anchor;
 mod check;
 mod checks_cmd;
+mod markers;
 mod net;
 mod remediate;
 
@@ -29,7 +30,8 @@ pub use remediate::by_name;
 
 /// Hash the files on this computer into a tamper-evident ledger.
 ///
-/// Scanning only reads your files. It never changes or deletes them.
+/// Scanning only reads your files. It never changes or deletes them. Only
+/// `scan --markers` adds something: one small hidden file per folder.
 /// `check` sends hashes of programs and scripts to the sources you enable.
 /// `upload` is the only command that sends a file, and it asks first.
 /// `remediate` moves flagged files, but only the ones you confirm.
@@ -64,6 +66,16 @@ pub enum Command {
         /// put the old plan back.
         #[arg(long)]
         boost: bool,
+        /// Afterwards, leave a small hidden file in each folder that says when it
+        /// was scanned. System folders are left out.
+        #[arg(long)]
+        markers: bool,
+    },
+    /// Check or remove the files that `scan --markers` leaves in folders.
+    Markers {
+        /// What to do.
+        #[command(subcommand)]
+        action: markers::Action,
     },
     /// Show totals and the last finished scan.
     Status,
@@ -268,6 +280,7 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             restart,
             limit,
             boost,
+            markers,
         } => {
             let roots = if paths.is_empty() {
                 scan::whole_computer()?
@@ -277,7 +290,7 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             let config = Config::load(&settings)?;
             let mut store = opened(Store::open(&folder), log)?;
             let options = Options {
-                roots,
+                roots: roots.clone(),
                 full,
                 restart,
                 limit,
@@ -296,7 +309,16 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             if live {
                 let _ = writeln!(log);
             }
-            show_scan(&result, out)
+            let shown = show_scan(&result, out);
+            if markers && result.finished {
+                markers::write(&mut store, &roots, out)?;
+            }
+            shown
+        }
+        Command::Markers { action } => {
+            let config = Config::load(&settings)?;
+            let mut store = opened(Store::open(&folder), log)?;
+            markers::run(action, &mut store, &config, out)?
         }
         Command::Status => show_status(&opened(Store::open(&folder), log)?, out),
         Command::Lookup { what } => {

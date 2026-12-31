@@ -439,3 +439,60 @@ fn verify_mentions_a_record_cut_short_and_the_next_scan_repairs_it() {
     s.scan();
     assert!(!s.run(&["verify"]).1.contains("cut short"));
 }
+
+#[test]
+fn markers_are_written_only_when_asked_for() {
+    let s = setup();
+    s.write("a.txt", "abc");
+    let folder = s.files.path().to_str().unwrap().to_owned();
+    let place = s.files.path().join(".glorfindel");
+    s.scan();
+    assert!(!place.exists());
+    let (code, text) = s.run(&["markers", "check", &folder]);
+    assert!(code == 1 && text.contains("no marker"), "{text}");
+
+    let (code, text) = s.run(&["scan", &folder, "--markers"]);
+    assert_eq!(code, 0);
+    assert!(text.contains("1 folders marked, 0 left out"), "{text}");
+    let (code, text) = s.run(&["markers", "check", &folder]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("This folder says: scanned 20"), "{text}");
+    assert!(text.contains("1 folders match the ledger, 0 do not."));
+
+    s.write("a.txt", "changed");
+    s.scan();
+    let (code, text) = s.run(&["markers", "check", &folder]);
+    assert!(code == 1 && text.contains("different"), "{text}");
+
+    let (code, text) = s.run(&["markers", "remove", &folder]);
+    assert_eq!((code, text.as_str()), (0, "1 markers removed, 0 failed\n"));
+    assert!(!place.exists());
+}
+
+#[test]
+fn an_unfinished_scan_writes_no_markers() {
+    let s = setup();
+    s.write("a.txt", "abc");
+    s.write("b.txt", "abcd");
+    let folder = s.files.path().to_str().unwrap().to_owned();
+    let (code, _) = s.run(&["scan", &folder, "--markers", "--limit", "1"]);
+    assert_eq!(code, 1);
+    assert!(!s.files.path().join(".glorfindel").exists());
+}
+
+#[test]
+fn a_folder_with_a_foreign_file_is_reported() {
+    let s = setup();
+    let folder = s.files.path().to_str().unwrap().to_owned();
+    let (code, text) = s.run(&["markers", "check", &folder]);
+    assert!(code == 1 && text.contains("nothing could be compared"));
+    s.write(".glorfindel", "mine");
+    let (_, text) = s.run(&["scan", &folder, "--markers"]);
+    assert!(
+        text.contains("0 folders marked, 0 left out, 1 failed"),
+        "{text}"
+    );
+    let (code, text) = s.run(&["markers", "check", &folder]);
+    assert!(code == 1 && text.contains("not ours"), "{text}");
+    assert!(s.run(&["verify"]).1.contains("intact"));
+}

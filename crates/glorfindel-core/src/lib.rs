@@ -1,7 +1,8 @@
 //! # glorfindel-core
 //!
 //! The engine behind the `glorfindel` scanner. It reads files, never changes
-//! them, and never sends them anywhere.
+//! them, and never sends them anywhere. The one thing it can add to a scanned
+//! folder is a small [`marker`] file, and only when asked.
 //!
 //! How the pieces fit together:
 //!
@@ -35,6 +36,7 @@ pub mod filetype;
 pub mod hashing;
 pub mod index;
 pub mod ledger;
+pub mod marker;
 pub mod merkle;
 pub mod meta;
 pub mod paths;

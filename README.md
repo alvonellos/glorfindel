@@ -38,6 +38,7 @@ $ target/release/glorfindel scan ~/Downloads
 $ target/release/glorfindel status
 $ target/release/glorfindel set-key        # your free VirusTotal key, stored by the system
 $ target/release/glorfindel check          # looks up hashes, sends no files
+$ target/release/glorfindel scan ~/Downloads --markers   # leave a note in each folder
 $ target/release/glorfindel --help
 ```
 

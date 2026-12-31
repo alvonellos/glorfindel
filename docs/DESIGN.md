@@ -86,6 +86,23 @@ operating system, and can restore every file.
 A rule such as "above this score, quarantine" can tick files by itself. It ships turned
 off, and ticking is not confirming.
 
+## Folder markers
+
+*(alvonellos)* A hidden file, `.glorfindel`, in each folder shows on the drive itself
+what has been scanned. Its root covers the hashes of the folder's files and the roots of
+its subfolders, so one changed file shows in every folder above it.
+
+*(Claude)* It is a hint and nothing more:
+
+- Malware can write a marker too, so no file is ever skipped because of one. `markers
+  check` compares them with the ledger, which decides.
+- Scanning promises only to read. Markers are written only with `scan --markers`, and
+  not in system folders, Git's folders or signed Mac programs.
+- A marker covers what the ledger recorded. Folders that could not be opened or were
+  excluded are not in it.
+- In a folder that is synchronised or tracked by Git, a marker is one more new file
+  there. `glorfindel markers remove` takes them all out.
+
 ## Secrets
 
 The VirusTotal key is entered once and kept in the system's credential store. It is never
