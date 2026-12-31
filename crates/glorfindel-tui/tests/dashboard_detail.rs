@@ -273,7 +273,7 @@ fn dates_cross_month_and_year_edges() {
 }
 
 #[test]
-fn triage_words_are_the_three_alex_asked_for() {
+fn triage_words_are_the_three_that_were_asked_for() {
     assert_eq!(Triage::Dirty.label(), "DIRTY");
     assert_eq!(Triage::Questionable.label(), "QUESTIONABLE");
     assert_eq!(Triage::NoDetections.label(), "NO DETECTIONS");

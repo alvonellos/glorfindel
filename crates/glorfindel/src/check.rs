@@ -12,7 +12,7 @@ use glorfindel_core::secrets::Finder;
 use glorfindel_core::store::Store;
 use glorfindel_core::verdict::State;
 use glorfindel_lookup::config::Config;
-use glorfindel_lookup::core_bridge::{LedgerJournal, resolve_pending};
+use glorfindel_lookup::core_bridge::{LedgerJournal, resolve_pending, work_remains};
 use glorfindel_lookup::secrets::{ApiKey, KEYS, SecretStore};
 use glorfindel_lookup::sources::{HashList, Http, VirusTotal};
 use glorfindel_lookup::submit::{self, Consent};
@@ -93,7 +93,8 @@ pub fn check(
     }
     let results = resolve_pending(&store, &setup.engine, limit)?;
 
-    let mut unanswered = !setup.keyless.is_empty();
+    let more = work_remains(&store, &setup.engine)?;
+    let mut unanswered = more || !setup.keyless.is_empty();
     let mut detected = false;
     for (sha256, report) in &results {
         let store = store.lock().unwrap_or_else(|p| p.into_inner());
@@ -113,6 +114,9 @@ pub fn check(
         unanswered |= !report.complete;
     }
     lines.push(format!("{} looked up.", results.len()));
+    if more {
+        lines.push("More files are waiting: run this again.".into());
+    }
     for source in &setup.keyless {
         let name = source.name();
         lines.push(format!(
@@ -317,6 +321,49 @@ mod tests {
             let hint = format!("{name}: no API key, run: glorfindel set-key {name}");
             assert!(text.contains(&hint), "{text}");
         }
+    }
+
+    /// 2026-12-31, Claude: from the code review of pull request 7.
+    #[test]
+    fn a_limit_that_leaves_files_waiting_is_not_success() {
+        let files = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            let script = format!("#!/bin/sh\necho {name}\n");
+            std::fs::write(files.path().join(format!("{name}.sh")), script).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let off = "enabled = false\nlimit = { per_minute = 1, per_day = 1 }\n";
+        let settings = format!("[virustotal]\n{off}[circl]\n{off}[malwarebazaar]\n{off}");
+        std::fs::write(dir.path().join("lookup.toml"), settings).unwrap();
+        let list = dir.path().join("bad.txt");
+        std::fs::write(&list, "a".repeat(64)).unwrap();
+        import_hashes(dir.path(), &list, "mine", &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let config = glorfindel_core::config::Config {
+            hot_folders: vec![],
+            discover: false,
+            ..Default::default()
+        };
+        let options = glorfindel_core::scan::Options {
+            roots: vec![files.path().into()],
+            ..Default::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        glorfindel_core::scan::run(&mut store, &config, &options, &stop, &mut |_| {}).unwrap();
+        drop(store);
+        let ask = |limit| {
+            let store = Store::open(dir.path()).unwrap();
+            let mut out = Vec::new();
+            let code = check(store, dir.path(), limit, &Keys::default(), &mut out).unwrap();
+            (code.unwrap(), String::from_utf8(out).unwrap())
+        };
+        let (code, text) = ask(1);
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("More files are waiting"), "{text}");
+        let (code, text) = ask(1);
+        assert_eq!(code, 0, "{text}");
     }
 
     #[test]

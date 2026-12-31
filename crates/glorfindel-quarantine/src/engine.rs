@@ -210,7 +210,7 @@ impl<'a> Engine<'a> {
         self.log(&item, Action::RestoreStart, "")?;
         vault::unseal(&sealed, &temp, &item.sha256)?;
         if let Err(e) = publish(&temp, &item.path) {
-            let _ = fs::remove_file(&temp);
+            let _ = remove(&temp);
             return Err(e);
         }
         self.store.finish(id, State::Restored, None)?;
@@ -245,6 +245,8 @@ impl<'a> Engine<'a> {
             if !self.ours(&item, &staged, &sealed) {
                 continue;
             }
+            // Like every other action: no record, no change.
+            self.log(&item, Action::RecoverStart, "")?;
             let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
             let state = if exists(&staged) {
                 // The original still exists: undo, and discard the copy.
@@ -274,8 +276,10 @@ impl<'a> Engine<'a> {
             } else {
                 State::Flagged
             };
-            self.store.finish(item.id, state, None)?;
+            // Recorded before the row changes. If this fails, the row still says
+            // "in progress", and the next call finds the same outcome again.
             self.log(&item, Action::Recovered, state.as_str())?;
+            self.store.finish(item.id, state, None)?;
             repaired.push(item.id);
         }
         Ok(repaired)
@@ -413,7 +417,18 @@ fn remove(path: &Path) -> io::Result<()> {
 /// if the name is taken; filesystems without links fall back to check+rename.
 fn publish(from: &Path, to: &Path) -> Result<(), Error> {
     match fs::hard_link(from, to) {
-        Ok(()) => Ok(fs::remove_file(from)?),
+        Ok(()) => {
+            // On Windows both names share the read-only flag. `remove` has to
+            // clear it, so it is put back on the name that stays.
+            #[cfg(windows)]
+            let perms = fs::metadata(from)?.permissions();
+            remove(from)?;
+            #[cfg(windows)]
+            if perms.readonly() {
+                fs::set_permissions(to, perms)?;
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             Err(Error::WouldOverwrite(to.to_path_buf()))
         }

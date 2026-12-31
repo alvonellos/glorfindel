@@ -99,6 +99,23 @@ fn quoted(path: &Path) -> Result<String, Error> {
 pub(crate) fn publish(target: &SftpTarget, files: &[Upload<'_>]) -> Result<(), Error> {
     target.check()?;
     let cd = format!("cd \"{}\"\n", target.directory);
+    // A folder marks a running export, for the same reason as in `ftp.rs`.
+    let lock = crate::lock_name(files);
+    target
+        .run(&format!("{cd}mkdir \"{lock}\"\n"))
+        .map_err(|e| match e {
+            Error::Sftp(why) => Error::Reserved {
+                lock: lock.clone(),
+                why,
+            },
+            other => other,
+        })?;
+    let result = publish_reserved(target, &cd, files);
+    let _ = target.run(&format!("{cd}rmdir \"{lock}\"\n"));
+    result
+}
+
+fn publish_reserved(target: &SftpTarget, cd: &str, files: &[Upload<'_>]) -> Result<(), Error> {
     let listing = target.run(&format!("{cd}ls -1\n"))?;
     for f in files {
         // `-b` echoes each command with a `sftp>` prefix; skip those lines.

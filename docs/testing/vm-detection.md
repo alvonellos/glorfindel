@@ -56,5 +56,5 @@ Only hashes are sent, never the files.
 Expect some misses. Glorfindel compares hashes, so a sample that was changed by one
 byte, or that nobody has reported yet, is unknown. The free VirusTotal key allows 4
 lookups a minute and 500 a day, and an unanswered sample counts as missed. Add
-`-WaitMinutes 30` to keep asking. Plan about one minute for every 4 samples.
+`-WaitMinutes 30` to keep asking. Plan about one minute for every 3 samples.
 Glorfindel looks up programs and scripts only, so an infected document or archive is missed too.

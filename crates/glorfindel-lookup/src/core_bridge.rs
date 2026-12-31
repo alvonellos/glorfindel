@@ -186,6 +186,43 @@ pub fn resolve_pending(
     engine: &Engine,
     limit: usize,
 ) -> glorfindel_core::error::Result<Vec<(String, Report)>> {
+    // First, because a file found on a local list needs no request at all.
+    let rechecked = recheck_lists(store, engine)?;
+    let mut work = askable(store, engine, limit)?;
+    work.retain(|(sha256, ..)| !rechecked.iter().any(|(r, _)| r == sha256));
+    let mut done = Vec::new();
+    for (sha256, hash, known) in work.into_iter().take(limit) {
+        let already = known.len();
+        let report = engine.lookup_with_prior(&hash, FileKind::Executable, known);
+        let now = glorfindel_core::meta::now();
+        let events: Vec<Event> = report.findings[already..]
+            .iter()
+            .map(|f| Event::Verdict(opinion(f, &sha256, now)))
+            .collect();
+        lock(store).record(events)?;
+        done.push((sha256, report));
+    }
+    // Old misses that are hits now come on top of `limit`.
+    done.extend(rechecked);
+    Ok(done)
+}
+
+/// Whether any program or script still has a question for some source, so that
+/// a caller can tell "all answered" from "the limit was reached".
+pub fn work_remains(store: &SharedStore, engine: &Engine) -> glorfindel_core::error::Result<bool> {
+    Ok(!askable(store, engine, 1)?.is_empty())
+}
+
+/// A SHA-256 as text and parsed, with the opinions that still count.
+type Question = (String, Hash, Vec<Finding>);
+
+/// At least `limit` contents that some source can still be asked about, if there
+/// are that many, most urgent first.
+fn askable(
+    store: &SharedStore,
+    engine: &Engine,
+    limit: usize,
+) -> glorfindel_core::error::Result<Vec<Question>> {
     let now = glorfindel_core::meta::now();
     let mut work: BTreeMap<String, (usize, Hash, Vec<Finding>)> = BTreeMap::new();
     {
@@ -226,23 +263,10 @@ pub fn resolve_pending(
     }
     let mut work: Vec<_> = work.into_iter().collect();
     work.sort_by_key(|(_, (rank, ..))| *rank);
-    let mut done = Vec::new();
-    let rechecked = recheck_lists(store, engine)?;
-    for (sha256, (_, hash, known)) in work.into_iter().take(limit) {
-        let already = known.len();
-        let report = engine.lookup_with_prior(&hash, FileKind::Executable, known);
-        let now = glorfindel_core::meta::now();
-        let events: Vec<Event> = report.findings[already..]
-            .iter()
-            .map(|f| Event::Verdict(opinion(f, &sha256, now)))
-            .collect();
-        lock(store).record(events)?;
-        done.push((sha256, report));
-    }
-    // Old misses that are hits now come on top of `limit`.
-    done.retain(|(sha256, _)| !rechecked.iter().any(|(r, _)| r == sha256));
-    done.extend(rechecked);
-    Ok(done)
+    Ok(work
+        .into_iter()
+        .map(|(sha256, (_, hash, known))| (sha256, hash, known))
+        .collect())
 }
 
 #[cfg(test)]
@@ -393,6 +417,24 @@ mod tests {
             assert_eq!(resolve_pending(&store, &known, 1).unwrap().len(), 1);
         }
         assert!(resolve_pending(&store, &known, 1).unwrap().is_empty());
+    }
+
+    /// 2026-12-31, Claude: from the code review of pull request 2.
+    #[test]
+    fn a_new_local_hit_spends_no_request() {
+        let (files, _data, store) = scanned(2);
+        assert!(work_remains(&store, &engine(&store, 10)).unwrap());
+        let path = files.path().join("lists.sqlite");
+        let list = || crate::sources::HashList::open(&path).unwrap();
+        // The list is empty at first, so both files are stored as misses.
+        let local = Engine::new(Default::default()).with_source(list(), None);
+        let all = resolve_pending(&store, &local, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        list().import(all[0].0.as_bytes(), "mine").unwrap();
+        let both = engine(&store, 10).with_source(list(), None);
+        let found = resolve_pending(&store, &both, 10).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(requests(&store), 1, "only the file that is not listed");
     }
 
     #[test]
