@@ -22,7 +22,7 @@ use crate::hashing::{hex, unhex};
 use crate::index::{Index, file_leaf};
 use crate::merkle::{Builder, Node, leaf};
 use crate::meta::{Millis, open_regular};
-use crate::paths::{decode, encode};
+use crate::paths::{decode, encode, tidy};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -270,6 +270,11 @@ pub struct Written {
 
 /// Put a marker in `top` and every folder below it that holds recorded files.
 /// `allowed` can refuse a folder. [`delicate`] folders are always left out.
+///
+/// NOTE(2026-12-31, Claude; found in review): a folder that was scanned earlier
+/// may have been replaced by a link since. Its recorded files can still be
+/// reached through the link, so each folder must be at its true location, or a
+/// marker would end up somewhere that was never scanned.
 pub fn write(
     index: &Index,
     top: &Path,
@@ -278,7 +283,8 @@ pub fn write(
 ) -> Result<Written> {
     let mut done = Written::default();
     each_folder(index, top, scanned, |folder, marker| {
-        if delicate(folder) || !allowed(folder) {
+        let moved = tidy(folder).is_ok_and(|real| real != folder);
+        if moved || delicate(folder) || !allowed(folder) {
             done.left_out += 1;
         } else if put(folder, &marker).is_ok() {
             done.marked += 1;
@@ -343,7 +349,8 @@ pub fn check(index: &Index, top: &Path, mut visit: impl FnMut(&Path, Match)) -> 
 
 /// Take out every marker in `top` and below, without following links. Folders
 /// in `exclude` are not entered. Returns how many were removed, and how many
-/// could not be.
+/// times it failed: a marker that stayed, or a folder that could not be read and
+/// may still hold some.
 pub fn remove(top: &Path, exclude: &[PathBuf]) -> (u64, u64) {
     let (mut removed, mut failed) = (0, 0);
     let mut folders = vec![top.to_owned()];
@@ -357,12 +364,17 @@ pub fn remove(top: &Path, exclude: &[PathBuf]) -> (u64, u64) {
                 Err(_) => failed += 1,
             }
         }
-        let entries = fs::read_dir(&folder).into_iter().flatten().flatten();
-        folders.extend(
-            entries
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| entry.path()),
-        );
+        let Ok(entries) = fs::read_dir(&folder) else {
+            failed += 1;
+            continue;
+        };
+        for entry in entries {
+            match entry.and_then(|entry| Ok((entry.file_type()?, entry.path()))) {
+                Ok((kind, path)) if kind.is_dir() => folders.push(path),
+                Ok(_) => {}
+                Err(_) => failed += 1,
+            }
+        }
     }
     (removed, failed)
 }

@@ -294,6 +294,28 @@ fn a_link_with_our_name_is_not_followed() {
     assert_eq!(fs::read_to_string(&target).unwrap(), marker().to_text());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_folder_replaced_by_a_link_is_left_alone() {
+    let d = drive();
+    let outside = tempfile::tempdir().unwrap();
+    // Everything recorded still seems to be there, but really is elsewhere.
+    fs::rename(d.top().join("sub"), outside.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("sub"), d.top().join("sub")).unwrap();
+    d.scan();
+    let written = d.mark(1000);
+    assert_eq!((written.marked, written.left_out), (2, 2));
+    assert_eq!(find(&outside.path().join("sub")), Found::Nothing);
+    assert_eq!(find(&outside.path().join("sub/deep")), Found::Nothing);
+}
+
+#[test]
+fn removing_says_when_a_folder_could_not_be_read() {
+    let d = drive();
+    assert_eq!(remove(&d.top().join("nowhere"), &[]), (0, 1));
+    assert_eq!(remove(&d.top(), &[]), (0, 0));
+}
+
 // Macs refuse such names, so there is nothing to test there.
 #[cfg(target_os = "linux")]
 #[test]
