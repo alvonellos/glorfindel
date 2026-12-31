@@ -138,6 +138,10 @@ fn open_folder(folder: &Path, hot: bool, rules: &Rules) -> Outcome {
         let (tier, score) = if meta.is_dir() {
             (Tier::of_folder(hot), 0)
         } else if meta.is_file() {
+            // Only an exact marker is passed over. See the note in `marker`.
+            if crate::marker::is_marker(&path) {
+                continue;
+            }
             let program = runs_by_name(&path) || executable_bit(&meta);
             let score = recency(&FileMeta::from_metadata(&meta), now);
             (Tier::of_file(hot, program), score)

@@ -26,6 +26,10 @@ The first version, 0.1.0.
 - `glorfindel remediate`: list, tick, quarantine, restore, purge and recover flagged
   files. Without `--yes` it only shows what it would do. A copy of the program named
   `aragorn` starts in this mode.
+- `glorfindel scan --markers`: a small hidden file in each folder that says when it was
+  scanned, with a Merkle root over its files and subfolders. `glorfindel markers check`
+  and `markers remove` compare them with the ledger and take them out. Off unless asked
+  for, and never a reason to skip a file.
 - End-to-end tests with fake services on Windows, Linux and Mac, a weekly full drive
   scan, and a detection test for virtual machines (`docs/testing/vm-detection.md`).
 - Pairing of several computers, with one elected server.
