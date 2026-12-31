@@ -1,0 +1,29 @@
+[package]
+name = "glorfindel"
+description = "Local-first file scanner with a tamper-evident ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+glorfindel-core.workspace = true
+ureq.workspace = true
+glorfindel-checks = { path = "../glorfindel-checks" }
+glorfindel-lookup = { path = "../glorfindel-lookup" }
+serde_json.workspace = true
+rpassword = "7"
+glorfindel-net = { path = "../glorfindel-net" }
+blake3.workspace = true
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+sysinfo.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
