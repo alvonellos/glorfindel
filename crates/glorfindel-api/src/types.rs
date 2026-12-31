@@ -201,6 +201,9 @@ pub enum QuarantineAction {
     Restore,
     /// Delete the vault copy for good.
     Purge,
+    /// Finish moves that a crash cut short. `ids` must name every item whose
+    /// state is `in_progress`.
+    Recover,
 }
 
 /// Body of `POST /v1/quarantine/apply`.

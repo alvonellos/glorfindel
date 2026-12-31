@@ -22,6 +22,11 @@ Pause holds the scan thread, so scans queued behind a paused one wait. Ticks
 change rows only; files move through `POST /v1/quarantine/apply` with
 `confirm: true`, which is refused while a scan is running.
 
+A flagged file that has since been removed or replaced is listed as `gone` or
+`changed` instead of `flagged`. Moves cut short by a crash stay `in_progress`
+until a confirmed `recover` request names every one of them; the server never
+repairs them by itself.
+
 ## HTTP
 
 See the route table in `src/http.rs` (also in `cargo doc`). Errors are always
