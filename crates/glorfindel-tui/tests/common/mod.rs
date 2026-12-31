@@ -43,6 +43,7 @@ impl Stub {
                 files_done: files.len() as u64,
                 files_total: None,
                 current: String::new(),
+                flagged: 0,
             },
             files,
             nodes: Vec::new(),
@@ -61,6 +62,7 @@ pub fn record(path: &str, verdict: Verdict) -> FileRecord {
         detections: None,
         source: "stub".into(),
         node: "n1".into(),
+        history: Default::default(),
     }
 }
 
@@ -78,12 +80,12 @@ impl DataSource for Stub {
     fn revision(&self) -> u64 {
         self.rev
     }
-    fn quota(&self) -> Quota {
-        Quota {
+    fn quota(&self) -> Option<Quota> {
+        Some(Quota {
             day_used: 0,
             day_limit: 500,
             minute_limit: 4,
-        }
+        })
     }
     fn nodes(&self) -> &[Node] {
         &self.nodes

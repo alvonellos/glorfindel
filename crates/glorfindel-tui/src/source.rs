@@ -6,10 +6,26 @@
 //! A network-backed source should refresh on its own thread and hand back its
 //! latest copy.
 
-use crate::model::{FileRecord, Node, Quota, ScanPhase, ScanStatus, Verdict};
+use crate::model::{FileRecord, History, Node, Quota, ScanPhase, ScanStatus, Verdict};
 
 /// Data and commands behind the screens.
 pub trait DataSource {
+    /// False while the data cannot be reached.
+    fn connected(&self) -> bool {
+        true
+    }
+    /// Why the file list is missing or cannot be trusted, if it is.
+    fn files_note(&self) -> Option<&str> {
+        None
+    }
+    /// True when [`DataSource::files`] holds only flagged files.
+    fn only_flagged(&self) -> bool {
+        false
+    }
+    /// A command that failed after it was accepted, reported once.
+    fn take_error(&mut self) -> Option<String> {
+        None
+    }
     /// Short name shown in the header, so sample data is never mistaken for real.
     fn name(&self) -> &str;
     /// Advances or refreshes. Called about four times a second.
@@ -21,13 +37,18 @@ pub trait DataSource {
     /// Changes whenever [`DataSource::files`] changes.
     fn revision(&self) -> u64;
     /// VirusTotal allowance.
-    fn quota(&self) -> Quota;
+    fn quota(&self) -> Option<Quota>;
     /// Computers in the group.
     fn nodes(&self) -> &[Node];
     /// Files whose path or hash contains `query`, at most `limit`.
     fn search(&self, query: &str, limit: usize) -> Vec<FileRecord>;
     /// Starts scanning `root`.
     fn start_scan(&mut self, root: &str) -> Result<(), String>;
+    /// Pauses a running scan or resumes a paused one. Returns true when the
+    /// scan is now paused.
+    fn toggle_pause(&mut self) -> Result<bool, String> {
+        Err("The scanner cannot pause yet".to_string())
+    }
     /// Stops the running scan.
     fn cancel_scan(&mut self) -> Result<(), String>;
 }
@@ -60,6 +81,19 @@ fn sample(
         detections: det,
         source: source.to_string(),
         node: node.to_string(),
+        history: History {
+            created: Some(1_790_000_000 + u64::from(seed) * 86_400),
+            accessed: Some(1_798_000_000),
+            modified: Some(1_795_000_000 + u64::from(seed) * 3_600),
+            seen: Some(u32::from(seed)),
+            nodes_seen: Some(1 + u32::from(seed % 3)),
+            last_seen: Some(1_798_700_000),
+            names: if verdict == Verdict::Malicious {
+                vec!["Trojan.GenericKD".to_string()]
+            } else {
+                Vec::new()
+            },
+        },
     }
 }
 
@@ -80,13 +114,13 @@ impl SampleSource {
             sample(
                 "C:\\Windows\\System32\\notepad.exe",
                 1,
-                KnownGood,
+                KnownSoftware,
                 None,
                 "NSRL",
                 "atlas",
             ),
             sample(
-                "C:\\Users\\user\\Downloads\\invoice_2026.pdf.exe",
+                "C:\\Users\\sam\\Downloads\\invoice_2026.pdf.exe",
                 2,
                 Malicious,
                 Some((58, 72)),
@@ -102,7 +136,7 @@ impl SampleSource {
                 "atlas",
             ),
             sample(
-                "C:\\Users\\user\\AppData\\Roaming\\updater\\svchost.exe",
+                "C:\\Users\\sam\\AppData\\Roaming\\updater\\svchost.exe",
                 4,
                 Suspicious,
                 Some((6, 70)),
@@ -110,7 +144,7 @@ impl SampleSource {
                 "boreas",
             ),
             sample(
-                "C:\\Users\\user\\Desktop\\holiday\u{202E}gpj.scr",
+                "C:\\Users\\sam\\Desktop\\holiday\u{202E}gpj.scr",
                 5,
                 Malicious,
                 None,
@@ -126,7 +160,7 @@ impl SampleSource {
                 "cirdan",
             ),
             sample(
-                "C:\\Users\\user\\Downloads\\driver_setup.msi",
+                "C:\\Users\\sam\\Downloads\\driver_setup.msi",
                 7,
                 Pending,
                 None,
@@ -134,7 +168,7 @@ impl SampleSource {
                 "atlas",
             ),
             sample(
-                "C:\\Users\\user\\.ssh\\deploy.sh",
+                "C:\\Users\\sam\\.ssh\\deploy.sh",
                 8,
                 NotChecked,
                 None,
@@ -152,10 +186,11 @@ impl SampleSource {
         ];
         let node = |name: &str, leader, online, uptime_secs, files_hashed| Node {
             name: name.to_string(),
+            you: name == "atlas",
             leader,
             online,
             uptime_secs,
-            files_hashed,
+            files_hashed: Some(files_hashed),
         };
         SampleSource {
             scan: ScanStatus {
@@ -164,6 +199,7 @@ impl SampleSource {
                 files_done: 0,
                 files_total: None,
                 current: String::new(),
+                flagged: 0,
             },
             all,
             shown: 0,
@@ -202,6 +238,7 @@ impl SampleSource {
             files_done: 0,
             files_total: Some(self.all.len() as u64),
             current: String::new(),
+            flagged: 0,
         };
     }
 }
@@ -245,8 +282,8 @@ impl DataSource for SampleSource {
         self.revision
     }
 
-    fn quota(&self) -> Quota {
-        self.quota
+    fn quota(&self) -> Option<Quota> {
+        Some(self.quota)
     }
 
     fn nodes(&self) -> &[Node] {
@@ -270,15 +307,24 @@ impl DataSource for SampleSource {
         if root.trim().is_empty() {
             return Err("Type a folder to scan".to_string());
         }
-        if self.scan.phase == ScanPhase::Running {
+        if matches!(self.scan.phase, ScanPhase::Running | ScanPhase::Paused) {
             return Err("A scan is already running".to_string());
         }
         self.begin(root.trim());
         Ok(())
     }
 
+    fn toggle_pause(&mut self) -> Result<bool, String> {
+        self.scan.phase = match self.scan.phase {
+            ScanPhase::Running => ScanPhase::Paused,
+            ScanPhase::Paused => ScanPhase::Running,
+            _ => return Err("No scan is running".to_string()),
+        };
+        Ok(self.scan.phase == ScanPhase::Paused)
+    }
+
     fn cancel_scan(&mut self) -> Result<(), String> {
-        if self.scan.phase != ScanPhase::Running {
+        if !matches!(self.scan.phase, ScanPhase::Running | ScanPhase::Paused) {
             return Err("No scan is running".to_string());
         }
         self.scan.phase = ScanPhase::Cancelled;

@@ -20,8 +20,13 @@
 #![deny(missing_docs)]
 
 pub mod app;
+pub mod cli;
 pub mod event_loop;
+pub mod mock;
 pub mod model;
+pub mod remote;
 pub mod sanitize;
 pub mod source;
+pub mod stats;
+pub mod ticks;
 pub mod ui;

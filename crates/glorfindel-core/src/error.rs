@@ -42,6 +42,10 @@ pub enum Error {
         /// How the two disagree.
         reason: String,
     },
+    /// An event was refused before it reached the ledger, because the index could
+    /// never have stored it.
+    #[error("event refused: {0}")]
+    InvalidEvent(&'static str),
     /// Another process has the ledger open.
     #[error("another glorfindel process is using {0}")]
     Locked(PathBuf),

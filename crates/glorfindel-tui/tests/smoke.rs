@@ -16,10 +16,10 @@ fn run(args: &[&str]) -> (Option<i32>, String, String) {
 
 #[test]
 fn once_prints_a_frame() {
-    let (code, stdout, _) = run(&["--once"]);
+    let (code, stdout, _) = run(&["--demo", "--once"]);
     assert_eq!(code, Some(0));
     assert!(stdout.contains("glorfindel"));
-    assert!(stdout.contains("finished"));
+    assert!(stdout.contains("Finished"));
     assert_eq!(stdout.lines().count(), 30);
 }
 
@@ -31,4 +31,18 @@ fn help_and_bad_arguments() {
     let (code, _, stderr) = run(&["--nope"]);
     assert_eq!(code, Some(2));
     assert!(stderr.contains("usage:"));
+}
+
+#[test]
+fn a_missing_token_explains_what_to_do() {
+    let (code, _, stderr) = run(&["--token-file", "/no/such/token"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("--demo"), "{stderr}");
+}
+
+#[test]
+fn refuses_to_send_the_token_to_another_computer() {
+    let (code, _, stderr) = run(&["--addr", "10.0.0.5:7878"]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("on this computer"), "{stderr}");
 }

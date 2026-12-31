@@ -4,3 +4,7 @@
 - First version: VirusTotal, MalwareBazaar, CIRCL, NSRL and ClamAV sources, persistent
   rate limiting, request log, OS credential store, `set-key` and `check` commands.
 - `glorfindel check` and `glorfindel set-key` call these lookups; `setup::build` assembles the sources.
+- Daily counts are also read from the ledger and from VirusTotal's own quota, and only ever raised.
+- `glorfindel import-hashes` adds downloaded lists to a local database that counts queries and hits.
+- `glorfindel upload` sends one file, only after a person types `upload`.
+- Ignored live tests for VirusTotal (`tests/live.rs`).

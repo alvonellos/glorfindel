@@ -118,7 +118,7 @@ fn scan_prompt_edits_and_rejects_empty() {
     app.source.fail = Some("Type a folder to scan".into());
     keys(&mut app, "sab");
     press(&mut app, KeyCode::Backspace);
-    assert_eq!(app.input, "a");
+    assert_eq!(app.input, if cfg!(windows) { "C:\\a" } else { "/a" });
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.mode, Mode::ScanPrompt, "stays open to fix the input");
     assert_eq!(app.message, "Type a folder to scan");
@@ -136,9 +136,9 @@ fn cancel_without_a_scan_says_so() {
 }
 
 #[test]
-fn filter_only_works_on_files() {
+fn filter_works_only_where_files_are_listed() {
     let mut app = done_app();
-    keys(&mut app, "f");
+    keys(&mut app, "4f");
     assert_eq!(app.filter, None);
     keys(&mut app, "2f");
     assert_eq!(app.filter, Some(Verdict::Malicious));

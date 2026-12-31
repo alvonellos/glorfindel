@@ -3,12 +3,12 @@
 //! 2026-12-31 Claude (for alvonellos): one function per input mode keeps every key's
 //! meaning in one place and lets tests drive the whole interface with events.
 
-use std::collections::HashSet;
-
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::model::{AfterAction, FileRecord, ScanPhase, Verdict, after_actions};
 use crate::source::DataSource;
+use crate::stats::{Monitor, SystemStats};
+use crate::ticks::{MemoryTicks, Ticks};
 
 /// Most rows a search asks for.
 pub const SEARCH_LIMIT: usize = 500;
@@ -18,7 +18,7 @@ const PAGE: isize = 10;
 /// The five screens, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
-    /// Progress, verdict counts and quota.
+    /// The dashboard: this computer, the others, and what was scanned.
     Scan,
     /// Every file with its verdict.
     Files,
@@ -43,7 +43,7 @@ impl Screen {
     /// Tab title.
     pub fn title(self) -> &'static str {
         match self {
-            Screen::Scan => "Scan",
+            Screen::Scan => "Home",
             Screen::Files => "Files",
             Screen::Search => "Search",
             Screen::Computers => "Computers",
@@ -89,7 +89,12 @@ pub struct App<S: DataSource> {
     pub message: String,
     /// Set once the person asks to leave.
     pub quit: bool,
-    done: HashSet<&'static str>,
+    /// Latest reading of this computer, if any.
+    pub stats: Option<SystemStats>,
+    /// Where ticks are saved.
+    pub ticks: Box<dyn Ticks>,
+    /// Takes readings; none in tests unless given.
+    pub monitor: Option<Box<dyn Monitor>>,
     // Cached so a large list is filtered once per change, not once per frame.
     rows: Vec<usize>,
     rows_key: Option<(u64, Option<Verdict>)>,
@@ -113,9 +118,11 @@ impl<S: DataSource> App<S> {
             query: String::new(),
             filter: None,
             selected: 0,
-            message: "Press s to scan, ? for help".to_string(),
+            message: "Press s to start a scan, ? for help".to_string(),
             quit: false,
-            done: HashSet::new(),
+            stats: None,
+            ticks: Box::new(MemoryTicks::default()),
+            monitor: None,
             rows: Vec::new(),
             rows_key: None,
             hits: Vec::new(),
@@ -129,6 +136,12 @@ impl<S: DataSource> App<S> {
     pub fn tick(&mut self) {
         let before = self.source.scan().phase;
         self.source.tick();
+        if let Some(reading) = self.monitor.as_mut().and_then(|m| m.sample()) {
+            self.stats = Some(reading);
+        }
+        if let Some(e) = self.source.take_error() {
+            self.message = e;
+        }
         // The footer must not keep saying "started" once the scan is over.
         if before == ScanPhase::Running && self.source.scan().phase == ScanPhase::Done {
             self.message = "Scan finished. Press 5 for what to do next".to_string();
@@ -169,19 +182,34 @@ impl<S: DataSource> App<S> {
 
     /// The after-action list.
     pub fn actions(&self) -> Vec<AfterAction> {
-        after_actions(self.source.files(), self.source.scan().phase)
+        let scan = self.source.scan();
+        let mut actions = after_actions(self.source.files(), scan.phase);
+        // Without the list, a flagged count must still not read as "nothing".
+        if self.source.files_note().is_some() && scan.flagged > 0 {
+            let text = format!(
+                "{} file(s) were flagged; search for them before using this computer",
+                scan.flagged
+            );
+            actions.insert(
+                0,
+                AfterAction {
+                    id: "flagged",
+                    text,
+                },
+            );
+        }
+        actions
     }
 
     /// Whether an action was ticked off.
     pub fn is_done(&self, id: &str) -> bool {
-        self.done.contains(id)
+        self.ticks.done(id)
     }
 
     /// Length of the list on the visible screen.
     pub fn len(&self) -> usize {
         match self.screen {
-            Screen::Scan => 0,
-            Screen::Files => self.rows.len(),
+            Screen::Scan | Screen::Files => self.rows.len(),
             Screen::Search => self.hits.len(),
             Screen::Computers => self.source.nodes().len(),
             Screen::Actions => self.actions().len(),
@@ -196,7 +224,7 @@ impl<S: DataSource> App<S> {
     /// The highlighted file on Files or Search.
     pub fn selected_file(&self) -> Option<&FileRecord> {
         match self.screen {
-            Screen::Files => self
+            Screen::Scan | Screen::Files => self
                 .rows
                 .get(self.selected)
                 .and_then(|&i| self.source.files().get(i)),
@@ -224,6 +252,9 @@ impl<S: DataSource> App<S> {
             Mode::ConfirmCancel => self.confirm_cancel(key.code),
             Mode::Help => self.mode = Mode::Normal,
             Mode::Detail => {
+                if key.code == KeyCode::Char(' ') {
+                    self.toggle_mark();
+                }
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                     self.mode = Mode::Normal;
                 }
@@ -271,22 +302,50 @@ impl<S: DataSource> App<S> {
             }
             KeyCode::Char('s') => {
                 self.show(Screen::Scan);
-                self.input = self.source.scan().root.clone();
+                let root = &self.source.scan().root;
+                // Never an empty prompt: a first-time person can just press Enter.
+                self.input = if !root.is_empty() {
+                    root.clone()
+                } else if cfg!(windows) {
+                    "C:\\".to_string()
+                } else {
+                    "/".to_string()
+                };
                 self.mode = Mode::ScanPrompt;
             }
             KeyCode::Char('x') => {
-                if self.source.scan().phase == ScanPhase::Running {
+                if matches!(
+                    self.source.scan().phase,
+                    ScanPhase::Running | ScanPhase::Paused
+                ) {
                     self.mode = Mode::ConfirmCancel;
                 } else {
                     self.message = "No scan is running".to_string();
                 }
             }
-            KeyCode::Char('f') if self.screen == Screen::Files => self.next_filter(),
+            KeyCode::Char('f') if matches!(self.screen, Screen::Scan | Screen::Files) => {
+                self.next_filter()
+            }
+            KeyCode::Char('F') if matches!(self.screen, Screen::Scan | Screen::Files) => {
+                self.previous_filter()
+            }
+            KeyCode::Esc if self.filter.is_some() => {
+                self.filter = None;
+                self.selected = 0;
+            }
+            KeyCode::Char('p') => {
+                self.message = match self.source.toggle_pause() {
+                    Ok(true) => "Scan paused. Press p to carry on".to_string(),
+                    Ok(false) => "Scan resumed".to_string(),
+                    Err(e) => e,
+                };
+            }
+            KeyCode::Char(' ') if self.selected_file().is_some() => self.toggle_mark(),
             KeyCode::Char(' ') if self.screen == Screen::Actions => {
-                if let Some(a) = self.actions().get(self.selected)
-                    && !self.done.remove(a.id)
+                if let Some(action) = self.actions().get(self.selected)
+                    && let Err(e) = self.ticks.toggle_done(action.id)
                 {
-                    self.done.insert(a.id);
+                    self.message = e;
                 }
             }
             KeyCode::Enter if self.selected_file().is_some() => self.mode = Mode::Detail,
@@ -294,10 +353,34 @@ impl<S: DataSource> App<S> {
         }
     }
 
+    /// Ticks or unticks the highlighted file for quarantine.
+    fn toggle_mark(&mut self) {
+        if let Some(file) = self.selected_file().cloned() {
+            self.message = match self.ticks.toggle_file(&file) {
+                Ok(true) => "Marked for quarantine. Nothing has been moved".to_string(),
+                Ok(false) => "Mark removed".to_string(),
+                Err(e) => e,
+            };
+        }
+    }
+
     fn next_filter(&mut self) {
         self.filter = match self.filter {
             None => Some(Verdict::ALL[0]),
             Some(v) => Verdict::ALL.iter().skip_while(|&&x| x != v).nth(1).copied(),
+        };
+        self.selected = 0;
+    }
+
+    fn previous_filter(&mut self) {
+        self.filter = match self.filter {
+            None => Verdict::ALL.last().copied(),
+            Some(v) => Verdict::ALL
+                .iter()
+                .rev()
+                .skip_while(|&&x| x != v)
+                .nth(1)
+                .copied(),
         };
         self.selected = 0;
     }
@@ -312,8 +395,10 @@ impl<S: DataSource> App<S> {
             KeyCode::Enter => match self.source.start_scan(&self.input) {
                 Ok(()) => {
                     // Ticks belong to the scan they were made on.
-                    self.done.clear();
-                    self.message = "Scan started".to_string();
+                    self.message = match self.ticks.clear_done() {
+                        Ok(()) => "Scan started".to_string(),
+                        Err(e) => e,
+                    };
                     self.mode = Mode::Normal;
                 }
                 Err(e) => self.message = e,

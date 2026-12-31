@@ -9,7 +9,7 @@ fn note(text: &str) -> Event {
 fn open(path: &Path) -> Result<(Ledger, Vec<String>)> {
     let folder = path.parent().unwrap();
     let mut seen = Vec::new();
-    let ledger = Ledger::open(
+    let mut ledger = Ledger::open(
         folder,
         DEFAULT_EPOCH_BYTES,
         Check::Everything,
@@ -21,6 +21,7 @@ fn open(path: &Path) -> Result<(Ledger, Vec<String>)> {
             Ok(())
         },
     )?;
+    ledger.repair()?;
     Ok((ledger, seen))
 }
 
@@ -60,22 +61,18 @@ fn records_survive_reopening_and_the_chain_continues() {
 
 #[test]
 fn changing_any_single_byte_is_noticed() {
-    let (_dir, path, head) = sample();
+    let (_dir, path, _) = sample();
     let good = fs::read(&path).unwrap();
     for i in 0..good.len() {
         let mut bad = good.clone();
         bad[i] ^= 1;
         fs::write(&path, &bad).unwrap();
-        match open(&path) {
-            Err(Error::LedgerCorrupt { .. }) => {}
-            // Raising the last record's length looks like a crash. Its bytes are
-            // set aside, and the shorter history is caught by the index.
-            Ok((ledger, _)) => {
-                assert!(ledger.recovered().is_some(), "byte {i} was accepted");
-                assert!(ledger.head().count < head.count);
-            }
-            Err(other) => panic!("byte {i}: {other}"),
-        }
+        let result = open(&path);
+        assert!(
+            matches!(result, Err(Error::LedgerCorrupt { .. })),
+            "byte {i} was accepted"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bad, "byte {i} changed the file");
     }
 }
 

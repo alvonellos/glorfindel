@@ -13,8 +13,8 @@ fn first_run_scan_follow_and_finish() {
     let mut app = App::new(SampleSource::new());
     let first = screen(&mut app);
     assert!(first.contains("SAMPLE DATA"));
-    assert!(first.contains("not started"));
-    assert!(first.contains("Press s to scan"));
+    assert!(first.contains("Check your files"));
+    assert!(first.contains("Press s to start"));
 
     keys(&mut app, "s");
     assert_eq!(app.mode, Mode::ScanPrompt);
@@ -22,18 +22,18 @@ fn first_run_scan_follow_and_finish() {
     keys(&mut app, "C:\\Users");
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.mode, Mode::Normal);
-    assert!(screen(&mut app).contains("running"));
+    assert!(screen(&mut app).contains("Scanning"));
 
     app.tick();
     let s = screen(&mut app);
-    assert!(s.contains("1 / 9 files"), "{s}");
+    assert!(s.contains("1 of 9 files"), "{s}");
     for _ in 0..20 {
         app.tick();
     }
     let s = screen(&mut app);
     assert!(s.contains("finished"));
     assert!(s.contains("Press 5 for what to do next"));
-    assert!(s.contains("9 / 9 files"));
+    assert!(s.contains("9 of 9 files"));
     assert!(s.contains("MALICIOUS"));
 }
 
@@ -96,10 +96,10 @@ fn check_the_computers() {
     keys(&mut app, "4");
     let s = screen(&mut app);
     assert!(s.contains("4 of 5 online"), "{s}");
-    assert!(s.contains("LEADER"));
+    assert!(s.contains("SERVER"));
     assert!(s.contains("OFFLINE"));
-    assert!(s.contains("leader: atlas"));
-    assert!(s.contains("388/500"));
+    assert!(s.contains("server: atlas"));
+    assert!(s.contains("388 of 500"));
 }
 
 #[test]
@@ -108,12 +108,12 @@ fn work_through_after_actions() {
     keys(&mut app, "5");
     let before = app.actions().len();
     assert!(before >= 5);
-    assert!(screen(&mut app).contains(&format!("({before} left)")));
+    assert!(screen(&mut app).contains(&format!("{before} left")));
     keys(&mut app, " ");
     assert!(screen(&mut app).contains("[x]"));
-    assert!(screen(&mut app).contains(&format!("({} left)", before - 1)));
+    assert!(screen(&mut app).contains(&format!("{} left", before - 1)));
     keys(&mut app, " ");
-    assert!(screen(&mut app).contains(&format!("({before} left)")));
+    assert!(screen(&mut app).contains(&format!("{before} left")));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn cancel_needs_confirmation() {
     app.source.start_scan("/").unwrap();
     keys(&mut app, "x");
     assert_eq!(app.mode, Mode::ConfirmCancel);
-    assert!(screen(&mut app).contains("Cancel scan?"));
+    assert!(screen(&mut app).contains("Cancel the scan?"));
     keys(&mut app, "n");
     assert_eq!(app.source.scan().phase, ScanPhase::Running);
     keys(&mut app, "xy");

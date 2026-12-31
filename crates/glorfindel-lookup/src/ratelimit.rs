@@ -146,6 +146,20 @@ impl RateLimiter {
         let _ = self.save(&s);
     }
 
+    /// Raise today's count to at least `used`, from a record that outlives the
+    /// quota file (the ledger) or from the server itself. It never lowers it,
+    /// so deleting or editing the file can't buy extra requests.
+    pub fn absorb(&self, used: u32) {
+        let now = self.clock.now();
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if now / DAY > s.day {
+            s.day = now / DAY;
+            s.used_today = 0;
+        }
+        s.used_today = s.used_today.max(used);
+        let _ = self.save(&s);
+    }
+
     fn save(&self, state: &State) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -247,6 +261,25 @@ mod tests {
         l.block_for(Duration::from_secs(30));
         assert_eq!(l.try_acquire(), Err(Duration::from_secs(30)));
         c.0.store(1030, Ordering::SeqCst);
+        assert!(l.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn absorbed_counts_only_ever_raise() {
+        let c = clock(DAY * 3);
+        let l = RateLimiter::with_clock(
+            Limit {
+                per_minute: 9,
+                per_day: 3,
+            },
+            c.clone(),
+        );
+        l.try_acquire().unwrap();
+        l.absorb(0);
+        l.try_acquire().unwrap();
+        l.absorb(3);
+        assert!(l.try_acquire().is_err());
+        c.0.store(DAY * 4, Ordering::SeqCst);
         assert!(l.try_acquire().is_ok());
     }
 

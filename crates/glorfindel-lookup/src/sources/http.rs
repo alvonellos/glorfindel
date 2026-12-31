@@ -65,6 +65,21 @@ impl Http {
         read(request.call())
     }
 
+    pub(crate) fn post_bytes(
+        &self,
+        path: &str,
+        header: (&str, &str),
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Reply, SourceError> {
+        let request = self
+            .agent
+            .post(format!("{}{path}", self.base))
+            .header(header.0, header.1)
+            .header("content-type", content_type);
+        read(request.send(body))
+    }
+
     pub(crate) fn post_form(
         &self,
         path: &str,
