@@ -288,3 +288,23 @@ fn undo_as_a_different_user_does_not_claim_success() {
     );
     assert!(journal.exists());
 }
+
+/// 2026-12-31, Claude: from the code review of pull request 3.
+#[test]
+fn a_policy_that_was_there_first_is_never_claimed() {
+    let (r, journal) = roots(Os::Linux, "there-first");
+    let targets = plan(&r);
+    apply(&Fake::default(), &targets, &journal).unwrap();
+    // The same policies, as if somebody else had set them: no journal.
+    std::fs::remove_file(&journal).unwrap();
+    let report = apply(&Fake::default(), &targets, &journal).unwrap();
+    let there = |o: &Result<Outcome, String>| matches!(o, Ok(Outcome::AlreadyThere));
+    assert_eq!(report.iter().filter(|(_, o)| there(o)).count(), 5);
+    assert!(!journal.exists(), "nothing of it is recorded as ours");
+    assert!(
+        undo(&Fake::default(), &targets, &journal)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(path_of(&targets, "Chrome").exists());
+}
