@@ -336,7 +336,7 @@ fn folders_with_unreadable_names_get_no_marker() {
 #[test]
 fn unreadable_files_are_counted_and_change_the_root() {
     let d = drive();
-    let path = encode(&d.top().join("sub/b"));
+    let path = encode(&d.top().join("sub").join("b"));
     let before = d.folders();
     let reason = crate::ledger::SkipReason::Unreadable("locked".into());
     let event = crate::ledger::Event::Skipped { path, reason };
