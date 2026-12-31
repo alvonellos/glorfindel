@@ -1,0 +1,23 @@
+name: Something is wrong
+description: Glorfindel failed or gave a wrong result
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please report security weaknesses privately, as SECURITY.md describes. Remove names, paths and keys you don't want to publish.
+  - type: textarea
+    id: what
+    attributes: { label: What happened, and what did you expect? }
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes: { label: Steps to reproduce }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: "Version (glorfindel --version)" }
+    validations: { required: true }
+  - type: dropdown
+    id: system
+    attributes: { label: System, options: [Windows, Linux, macOS] }
+    validations: { required: true }
