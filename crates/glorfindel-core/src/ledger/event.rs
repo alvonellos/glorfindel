@@ -5,7 +5,8 @@
 //! index. Never remove or repurpose a variant, because old ledgers still
 //! contain it. New fields need `#[serde(default)]`.
 
-use crate::hashing::Digests;
+use crate::error::{Error, Result};
+use crate::hashing::{Digests, unhex};
 use crate::meta::{FileMeta, Millis};
 use crate::priority::Tier;
 use crate::verdict::Opinion;
@@ -124,4 +125,48 @@ pub enum Event {
         /// The remark.
         text: String,
     },
+}
+
+impl Event {
+    /// Check that the index will be able to store this.
+    ///
+    /// NOTE(2026-12-31, Claude): the ledger can't take a record back. An event
+    /// with a malformed hash used to be written first and refused by the index
+    /// afterwards, which left the data folder impossible to open.
+    ///
+    /// ```
+    /// use glorfindel_core::ledger::Event;
+    /// let note = Event::Note { text: "anything".into() };
+    /// assert!(note.validate().is_ok());
+    /// ```
+    pub fn validate(&self) -> Result<()> {
+        let hash = |text: &str, bytes: usize| unhex(text).is_some_and(|h| h.len() == bytes);
+        let fits = |number: u64| i64::try_from(number).is_ok();
+        let problem = match self {
+            Event::File {
+                meta,
+                fast,
+                digests,
+                ..
+            } => {
+                if !(hash(&digests.sha256, 32)
+                    && hash(&digests.sha1, 20)
+                    && hash(&digests.md5, 16)
+                    && hash(fast, 32))
+                {
+                    "a file hash is malformed"
+                } else if !fits(meta.size) {
+                    "a file size is impossible"
+                } else {
+                    return Ok(());
+                }
+            }
+            Event::Verdict(opinion) if !hash(&opinion.sha256, 32) => {
+                "a verdict is not about a SHA-256"
+            }
+            Event::ScanFinished { files, .. } if !fits(*files) => "a file count is impossible",
+            _ => return Ok(()),
+        };
+        Err(Error::InvalidEvent(problem))
+    }
 }

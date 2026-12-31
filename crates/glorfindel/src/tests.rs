@@ -129,7 +129,7 @@ fn opinions_are_shown_with_their_source() {
         state: glorfindel_core::verdict::State::Malicious,
         detail: "60 of 72 engines".into(),
         license: "test".into(),
-        checked: 0,
+        checked: i64::MAX, // Recorded as "now".
     };
     store
         .record(vec![glorfindel_core::ledger::Event::Verdict(opinion)])

@@ -153,7 +153,14 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
             check::check(store, &folder, limit, &keys, out)?
         }
         Command::Verify => {
-            let store = opened(open_checked(&folder), log)?;
+            let store = open_checked(&folder)?;
+            if store.torn() {
+                let _ = writeln!(
+                    log,
+                    "The last run was cut short and left an unfinished record. \
+                     The next scan moves it aside."
+                );
+            }
             let head = store.head();
             say(out, format_args!("The ledger is intact."))
                 .and_then(|()| say(out, format_args!("records  {}", head.count)))
@@ -164,7 +171,9 @@ pub fn run(args: Args, out: &mut dyn Write, log: &mut dyn Write) -> Result<u8, E
         Command::Anchor { seal, calendar } => {
             // Checked completely first, because a timestamp on a damaged history
             // would be worse than none.
-            let mut store = opened(open_checked(&folder), log)?;
+            let mut store = open_checked(&folder)?;
+            store.repair()?;
+            let mut store = opened(Ok(store), log)?;
             if seal {
                 store.seal()?;
             }

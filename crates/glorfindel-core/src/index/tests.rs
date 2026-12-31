@@ -348,8 +348,8 @@ fn opinions_replace_older_ones_and_end_the_question() {
         license: "test".into(),
         checked,
     };
-    let newest = opinion("vt", State::Malicious, 9);
-    let other = opinion("nsrl", State::Known, 5);
+    let newest = opinion("vt", State::Malicious, 3);
+    let other = opinion("nsrl", State::Known, 2);
     apply(
         &mut index,
         [
@@ -365,8 +365,8 @@ fn opinions_replace_older_ones_and_end_the_question() {
         [other, newest]
     );
     assert!(index.opinions("junk").unwrap().is_empty());
-    assert!(index.lookup_candidates("vt", 9).unwrap().0.is_empty());
-    assert_eq!(index.lookup_candidates("circl", 9).unwrap().0.len(), 1);
+    assert!(index.candidates_at("vt", 9, 10).unwrap().0.is_empty());
+    assert_eq!(index.candidates_at("circl", 9, 10).unwrap().0.len(), 1);
 }
 
 #[test]
@@ -417,4 +417,73 @@ fn one_bad_opinion_makes_a_detection() {
     let all = found(index.detections(10).unwrap());
     assert_eq!(all, ["/bad", "/bad copy", "/doubtful"]);
     assert_eq!(index.detections(1).unwrap().len(), 1);
+}
+
+#[test]
+fn old_answers_are_asked_again_after_new_questions() {
+    let mut index = index();
+    let old = hash_reader(&b"old"[..]).unwrap().digests.sha256;
+    let answer = |state| {
+        Event::Verdict(Opinion {
+            sha256: old.clone(),
+            source: "vt".into(),
+            state,
+            detail: String::new(),
+            license: String::new(),
+            checked: 0,
+        })
+    };
+    apply(&mut index, vec![file("/old.exe", b"old")]);
+    for state in State::ALL {
+        apply(&mut index, vec![answer(state)]);
+        let ask = |now| found(index.candidates_at("vt", 9, now).unwrap().0);
+        assert!(ask(state.lasts() - 1).is_empty(), "{state:?}");
+        assert_eq!(ask(state.lasts()), ["/old.exe"], "{state:?}");
+        let opinion = &index.opinions(&old).unwrap()[0];
+        assert!(opinion.is_stale(state.lasts()) && !opinion.is_stale(state.lasts() - 1));
+    }
+    apply(&mut index, vec![file("/new.exe", b"new")]);
+    let both = index.candidates_at("vt", 9, i64::MAX).unwrap().0;
+    assert_eq!(found(both), ["/new.exe", "/old.exe"]);
+}
+
+#[test]
+fn a_late_older_answer_never_replaces_a_newer_one() {
+    let mut index = index();
+    let sha256 = "ab".repeat(32);
+    let answer = |state, checked| {
+        Event::Verdict(Opinion {
+            sha256: sha256.clone(),
+            source: "vt".into(),
+            state,
+            detail: String::new(),
+            license: String::new(),
+            checked,
+        })
+    };
+    // The second arrives as record 3, so it can't be from moment 99.
+    apply(&mut index, vec![gone("/x"), gone("/y")]);
+    apply(&mut index, vec![answer(State::Malicious, 99)]);
+    apply(&mut index, vec![answer(State::NoDetections, 2)]);
+    let opinion = index.opinions(&sha256).unwrap().remove(0);
+    assert_eq!((opinion.state, opinion.checked), (State::Malicious, 3));
+    apply(&mut index, vec![answer(State::NoDetections, 5)]);
+    assert_eq!(
+        index.opinions(&sha256).unwrap()[0].state,
+        State::NoDetections
+    );
+}
+
+#[test]
+fn a_gap_in_the_records_is_refused() {
+    let mut index = index();
+    let at = |count| {
+        let hash = [0; 32];
+        let event = gone("/x");
+        (Head { count, hash }, Entry { time: 0, event })
+    };
+    assert!(index.apply(&[at(2)]).is_err());
+    index.apply(&[at(1)]).unwrap();
+    assert!(index.apply(&[at(1)]).is_err());
+    assert_eq!(index.head().unwrap().unwrap().count, 1);
 }

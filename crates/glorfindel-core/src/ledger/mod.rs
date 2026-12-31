@@ -139,6 +139,8 @@ pub struct Ledger {
     /// Merkle tree over the current epoch's records.
     tree: merkle::Builder,
     end: u64,
+    /// Whether a half-written record still follows the last good one.
+    torn: bool,
     recovered: Option<PathBuf>,
     _lock: File,
 }
@@ -170,8 +172,8 @@ impl Ledger {
     /// `visit` sees every checked record in order, with the chain's position
     /// just after that record.
     ///
-    /// A half-written final record, left by a crash or power cut, is moved to a
-    /// separate `.torn` file and never silently deleted.
+    /// Opening never removes anything. A half-written final record, left by a
+    /// crash or power cut, stays until [`Ledger::repair`] or the next append.
     ///
     /// ```
     /// use glorfindel_core::ledger::{Check, DEFAULT_EPOCH_BYTES, Event, Ledger};
@@ -216,7 +218,7 @@ impl Ledger {
                 epoch += 1;
                 continue;
             }
-            let mut ledger = Self {
+            return Ok(Self {
                 folder: folder.to_owned(),
                 file,
                 epoch,
@@ -225,16 +227,31 @@ impl Ledger {
                 head,
                 tree: checked.tree,
                 end: checked.end,
+                torn: checked.torn,
                 recovered: None,
                 _lock: lock,
-            };
-            if checked.torn {
-                ledger
-                    .set_torn_tail_aside()
-                    .map_err(|e| Error::io(&path, e))?;
-            }
-            return Ok(ledger);
+            });
         }
+    }
+
+    /// Move a half-written final record, if there is one, to a separate `.torn`
+    /// file. It is never simply deleted.
+    ///
+    /// NOTE(2026-12-31, Claude): this used to happen while opening, before
+    /// anyone had compared the ledger with the index. One damaged byte could
+    /// then cut off good records, even during a check.
+    pub fn repair(&mut self) -> Result<()> {
+        if self.torn {
+            self.set_torn_tail_aside()
+                .map_err(|e| Error::io(&self.folder, e))?;
+            self.torn = false;
+        }
+        Ok(())
+    }
+
+    /// Whether a half-written record follows the last good one.
+    pub fn torn(&self) -> bool {
+        self.torn
     }
 
     fn set_torn_tail_aside(&mut self) -> std::io::Result<()> {
@@ -258,6 +275,7 @@ impl Ledger {
     /// The seal is written before the next epoch exists. After a crash between
     /// the two, the epoch is simply sealed again.
     pub fn seal(&mut self) -> Result<Option<Seal>> {
+        self.repair()?;
         if self.head.count == self.start.count {
             return Ok(None);
         }
@@ -294,6 +312,8 @@ impl Ledger {
     ///
     /// Returns each stored entry with the chain's position after it.
     pub fn append(&mut self, events: Vec<Event>) -> Result<Vec<(Head, Entry)>> {
+        events.iter().try_for_each(Event::validate)?;
+        self.repair()?;
         let mut bytes = Vec::new();
         let mut stored = Vec::with_capacity(events.len());
         let mut leaves = Vec::with_capacity(events.len());
@@ -354,7 +374,7 @@ impl Ledger {
             .collect()
     }
 
-    /// Where a half-written final record was put, if opening found one.
+    /// Where a half-written final record was put, if there was one.
     pub fn recovered(&self) -> Option<&Path> {
         self.recovered.as_deref()
     }
@@ -469,6 +489,9 @@ fn check_epoch(
             Frame::Torn if !last => {
                 return Err(corrupt(head.count, "a sealed epoch is incomplete"));
             }
+            Frame::Torn if !unfinished(path, end)? => {
+                return Err(corrupt(head.count, "the record length is damaged"));
+            }
             Frame::End | Frame::Torn => {
                 return Ok(Checked {
                     head,
@@ -490,6 +513,33 @@ fn check_epoch(
             }
         }
     }
+}
+
+/// Whether the bytes after the last good record are really a record that was cut
+/// short, and not whole records behind a damaged length.
+///
+/// Records are JSON, so a record that was cut short is unfinished JSON. If the
+/// JSON is complete, its length must match the one written in front of it.
+fn unfinished(path: &Path, end: u64) -> Result<bool> {
+    let mut tail = Vec::new();
+    File::open(path)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::Start(end))?;
+            file.read_to_end(&mut tail)
+        })
+        .map_err(|e| Error::io(path, e))?;
+    let Some((length, body)) = tail.split_first_chunk::<4>() else {
+        return Ok(true);
+    };
+    // Some file systems leave zeros where data had not arrived yet.
+    let written = body.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+    let mut json =
+        serde_json::Deserializer::from_slice(&body[..written]).into_iter::<serde::de::IgnoredAny>();
+    Ok(match json.next() {
+        None => true,
+        Some(Err(e)) => e.is_eof(),
+        Some(Ok(_)) => json.byte_offset() == u32::from_le_bytes(*length) as usize,
+    })
 }
 
 fn corrupt(seq: u64, reason: impl Into<String>) -> Error {
