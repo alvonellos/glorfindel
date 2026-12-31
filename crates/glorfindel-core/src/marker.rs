@@ -256,7 +256,7 @@ fn folder_leaf(name: &str, root: &Node) -> Node {
     leaf(&data)
 }
 
-/// What [`write`] did.
+/// What [`write()`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
     /// Folders that now have an up-to-date marker.
