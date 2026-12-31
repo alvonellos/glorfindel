@@ -26,6 +26,10 @@ The first version, 0.1.0.
 - Pairing of several computers, with one elected server.
 - Local API, terminal interface and command line.
 
+### Fixed
+
+- Macs can send network packets over 9 KB, so a vote with a long request log arrives.
+
 ### Security
 
 - A damaged ledger is never shortened to make it readable.

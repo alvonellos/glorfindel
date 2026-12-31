@@ -300,3 +300,58 @@ fn a_crashed_lookup_is_logged_and_the_computer_carries_on() {
     let log = run_alone(Arc::new(|_| panic!("deliberate, from a test")));
     assert!(log.contains("Lookup stopped unexpectedly"), "{log}");
 }
+
+#[test]
+fn running_with_check_asks_the_configured_sources() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    init(folder.path());
+    offline(folder.path());
+    let (code, text) = command(
+        NetCommand::Run {
+            link: link(free_port(), &[free_port()]),
+            seconds: Some(5),
+            check: true,
+            snmp: None,
+            snmp_community: None,
+            quick: true,
+        },
+        folder.path(),
+    );
+    assert_eq!(code.unwrap(), 0, "{text}");
+    assert!(text.contains("now the server"), "{text}");
+    // Every source is off, so nothing is known and nothing went wrong.
+    assert!(!text.contains("Lookup"), "{text}");
+}
+
+#[test]
+fn adding_two_computers_says_how_to_share_the_final_list() {
+    let first = tempfile::tempdir().unwrap();
+    let code = init(first.path());
+    let port = free_port();
+    let path = first.path().to_owned();
+    let host = thread::spawn(move || {
+        let invite = NetCommand::Invite {
+            link: link(port, &[free_port()]),
+            seconds: 10,
+        };
+        command(invite, &path)
+    });
+    for name in ["laptop", "tablet"] {
+        let folder = tempfile::tempdir().unwrap();
+        let join = NetCommand::Join {
+            code: code.clone(),
+            name: name.into(),
+            link: link(free_port(), &[port]),
+            seconds: 5,
+        };
+        let (result, text) = command(join, folder.path());
+        assert_eq!(result.unwrap(), 0, "{name}: {text}");
+    }
+    let (result, text) = host.join().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(text.contains("2 computers added."), "{text}");
+    assert!(text.contains("Run `net join` again"), "{text}");
+    let members = Home(first.path().join("net")).roster().unwrap();
+    assert_eq!(members.members().len(), 3);
+}
