@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use glorfindel_core::Error;
 use glorfindel_core::ledger::Event;
-use glorfindel_core::paths::display;
+use glorfindel_core::paths::{display, encode};
 use glorfindel_core::secrets::Finder;
 use glorfindel_core::store::Store;
 use glorfindel_core::verdict::State;
@@ -164,7 +164,9 @@ pub fn import_hashes(
     let list = HashList::open(&folder.join(setup::HASH_LIST_FILE)).map_err(failed)?;
     let done = list.import(reader, name).map_err(failed)?;
     let (added, rejected) = (done.added, done.rejected);
-    Ok(writeln!(out, "{added} hashes added, {rejected} lines rejected.").map(|()| 0))
+    // Nothing usable at all is a failure a script should notice.
+    let code = u8::from(added == 0 && rejected > 0);
+    Ok(writeln!(out, "{added} hashes added, {rejected} lines rejected.").map(|()| code))
 }
 
 /// Upload one file to VirusTotal after the person at the keyboard agrees.
@@ -213,7 +215,8 @@ fn upload_with(
     let prompt = format!(
         "{}\n{} ({} bytes)\nType the word upload to send it: ",
         submit::WARNING,
-        file.display(),
+        // Escaped, so a crafted name can't disguise which file is sent.
+        display(&encode(file)),
         contents.len()
     );
     let mut typed = String::new();

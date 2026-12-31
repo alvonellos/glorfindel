@@ -1,7 +1,7 @@
 //! Joins the lookups to `glorfindel-core`: requests and answers become ledger
 //! events, so the ledger stays the single source of truth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -121,6 +121,60 @@ fn prior(opinion: &Opinion) -> Option<Finding> {
     Some(Finding::new(source, verdict))
 }
 
+/// A list imported after a file was checked must still catch it, so stored
+/// misses are compared with the local lists again. Records and returns hits.
+fn recheck_lists(
+    store: &SharedStore,
+    engine: &Engine,
+) -> glorfindel_core::error::Result<Vec<(String, Report)>> {
+    let source = SourceId::HashList;
+    if !engine.source_ids().contains(&source) {
+        return Ok(Vec::new());
+    }
+    let mut missed = BTreeSet::new();
+    {
+        let store = lock(store);
+        store.index.each_path(|path| {
+            let content = store.index.file(&path)?.and_then(|f| f.content);
+            let Some(content) = content else {
+                return Ok(());
+            };
+            let sha256 = content.digests.sha256;
+            let opinions = store.index.opinions(&sha256)?;
+            if opinions
+                .iter()
+                .any(|o| o.source == source.name() && o.state == State::NotFound)
+            {
+                missed.insert(sha256);
+            }
+            Ok(())
+        })?;
+    }
+    let mut found = Vec::new();
+    for sha256 in missed {
+        let Ok(hash) = sha256.parse::<Hash>() else {
+            continue;
+        };
+        let report = match engine.recheck(source, &hash) {
+            Some(Ok(finding)) if finding.verdict != Verdict::Unknown => {
+                let event =
+                    Event::Verdict(opinion(&finding, &sha256, glorfindel_core::meta::now()));
+                lock(store).record(vec![event])?;
+                Report {
+                    verdict: finding.verdict.clone(),
+                    digests: finding.digests.clone(),
+                    findings: vec![finding],
+                    errors: Vec::new(),
+                    complete: true,
+                }
+            }
+            _ => continue,
+        };
+        found.push((sha256, report));
+    }
+    Ok(found)
+}
+
 /// Look up to `limit` programs and scripts that still need an answer, in the
 /// scan's priority order, and record each new opinion. Files that seem to hold
 /// secrets are never included. Returns what was learned.
@@ -173,6 +227,7 @@ pub fn resolve_pending(
     let mut work: Vec<_> = work.into_iter().collect();
     work.sort_by_key(|(_, (rank, ..))| *rank);
     let mut done = Vec::new();
+    let rechecked = recheck_lists(store, engine)?;
     for (sha256, (_, hash, known)) in work.into_iter().take(limit) {
         let already = known.len();
         let report = engine.lookup_with_prior(&hash, FileKind::Executable, known);
@@ -184,6 +239,9 @@ pub fn resolve_pending(
         lock(store).record(events)?;
         done.push((sha256, report));
     }
+    // Old misses that are hits now come on top of `limit`.
+    done.retain(|(sha256, _)| !rechecked.iter().any(|(r, _)| r == sha256));
+    done.extend(rechecked);
     Ok(done)
 }
 

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Source, SourceError};
-use crate::{Finding, Hash, SourceId, Verdict};
+use crate::{Finding, Hash, HashAlgo, SourceId, Verdict};
 
 /// What an import did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,9 +58,10 @@ impl HashList {
         self.db.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Import a text list with one hash per line, as MalwareBazaar publishes
-    /// them. Lines starting with `#` are comments, and quotes are ignored.
-    /// Importing is all or nothing.
+    /// Import a SHA-256 list: one hash per line, or CSV rows holding one, as
+    /// MalwareBazaar publishes them. Lines starting with `#` are comments. A
+    /// line without a SHA-256 is rejected, because lookups use nothing else: an
+    /// MD5 or SHA-1 entry would never match. Importing is all or nothing.
     pub fn import(&self, reader: impl BufRead, list: &str) -> Result<Imported, SourceError> {
         let mut done = Imported::default();
         let mut db = self.db();
@@ -71,21 +72,48 @@ impl HashList {
                 .map_err(failed)?;
             for line in reader.lines() {
                 let line = line.map_err(failed)?;
-                let text = line.trim().trim_matches('"');
+                let text = line.trim();
                 if text.is_empty() || text.starts_with('#') {
                     continue;
                 }
-                match text.parse::<Hash>() {
-                    Ok(hash) => {
+                let sha256 = text
+                    .split(',')
+                    .filter_map(|f| f.trim().trim_matches('"').parse::<Hash>().ok())
+                    .find(|h| h.algo() == HashAlgo::Sha256);
+                match sha256 {
+                    Some(hash) => {
                         let rows = insert.execute(params![hash.as_str(), list]);
                         done.added += rows.map_err(failed)? as u64;
                     }
-                    Err(_) => done.rejected += 1,
+                    None => done.rejected += 1,
                 }
             }
         }
         tx.commit().map_err(failed)?;
         Ok(done)
+    }
+
+    fn listed(db: &Connection, hash: &Hash) -> Result<Finding, SourceError> {
+        let list: Option<String> = db
+            .query_row(
+                "SELECT list FROM listed WHERE hash = ?1",
+                [hash.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(failed)?;
+        let verdict = if list.is_some() {
+            Verdict::Malicious {
+                detections: 1,
+                engines: 1,
+            }
+        } else {
+            Verdict::Unknown
+        };
+        Ok(Finding {
+            label: list,
+            ..Finding::new(SourceId::HashList, verdict)
+        })
     }
 
     /// Counts for one hash.
@@ -141,33 +169,20 @@ impl Source for HashList {
 
     fn query(&self, hash: &Hash) -> Result<Finding, SourceError> {
         let db = self.db();
-        let list: Option<String> = db
-            .query_row(
-                "SELECT list FROM listed WHERE hash = ?1",
-                [hash.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(failed)?;
+        let finding = Self::listed(&db, hash)?;
+        let hit = finding.verdict != Verdict::Unknown;
         db.execute(
             "INSERT INTO stats VALUES (?1, 1, ?2, unixepoch())
              ON CONFLICT(hash) DO UPDATE SET
                  queries = queries + 1, hits = hits + ?2, last = unixepoch()",
-            params![hash.as_str(), i64::from(list.is_some())],
+            params![hash.as_str(), i64::from(hit)],
         )
         .map_err(failed)?;
-        let verdict = if list.is_some() {
-            Verdict::Malicious {
-                detections: 1,
-                engines: 1,
-            }
-        } else {
-            Verdict::Unknown
-        };
-        Ok(Finding {
-            label: list,
-            ..Finding::new(SourceId::HashList, verdict)
-        })
+        Ok(finding)
+    }
+
+    fn recheck(&self, hash: &Hash) -> Option<Result<Finding, SourceError>> {
+        Some(Self::listed(&self.db(), hash))
     }
 }
 
@@ -195,11 +210,26 @@ mod tests {
             "a".repeat(64)
         );
         let done = list.import(text.as_bytes(), "bazaar").unwrap();
-        assert_eq!((done.added, done.rejected), (2, 1));
+        // The MD5 line and the junk line can never match.
+        assert_eq!((done.added, done.rejected), (1, 2));
         let found = list.query(&hash("a")).unwrap();
         assert!(matches!(found.verdict, Verdict::Malicious { .. }));
         assert_eq!(found.label.as_deref(), Some("bazaar"));
         assert_eq!(list.query(&hash("c")).unwrap().verdict, Verdict::Unknown);
+    }
+
+    #[test]
+    fn takes_the_sha256_out_of_a_csv_row() {
+        let (_dir, list) = list();
+        let row = format!(
+            "\"2026-12-31 00:00:00\", \"{}\", \"{}\", \"x.exe\"\n",
+            "a".repeat(64),
+            "b".repeat(32)
+        );
+        let done = list.import(row.as_bytes(), "l").unwrap();
+        assert_eq!((done.added, done.rejected), (1, 0));
+        assert!(list.recheck(&hash("a")).unwrap().unwrap().label.is_some());
+        assert_eq!(list.stats(&hash("a")).unwrap(), Stats::default());
     }
 
     #[test]

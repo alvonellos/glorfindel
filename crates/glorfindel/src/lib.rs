@@ -116,7 +116,7 @@ pub enum Command {
     },
     /// List recorded files that a source called malware or suspicious.
     Detections,
-    /// Add a downloaded list of known-bad hashes, one per line.
+    /// Add a downloaded list of known-bad SHA-256 hashes, as text or CSV.
     ImportHashes {
         /// The text or CSV list.
         file: PathBuf,

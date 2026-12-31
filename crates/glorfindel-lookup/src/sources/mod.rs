@@ -56,6 +56,12 @@ pub trait Source: Send + Sync {
         true
     }
 
+    /// For local sources whose contents change, such as imported lists: ask
+    /// again about a hash that missed before, without counting it as a query.
+    fn recheck(&self, _hash: &Hash) -> Option<Result<Finding, SourceError>> {
+        None
+    }
+
     /// Ask. "Not found" is `Ok` with [`crate::Verdict::Unknown`].
     fn query(&self, hash: &Hash) -> Result<Finding, SourceError>;
 }

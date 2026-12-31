@@ -381,3 +381,38 @@ fn imported_hashes_flag_a_scanned_script() {
     let (_, after) = s.run(&["lookup", &script]);
     assert!(after.contains("hashlist: Malicious"), "{after}");
 }
+
+#[test]
+fn a_list_imported_after_checking_still_catches_the_file() {
+    let s = setup();
+    let script = s.write("late.sh", "#!/bin/sh\necho late\n");
+    s.scan();
+    let (_, shown) = s.run(&["lookup", &script]);
+    let sha256 = shown
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("sha256"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    fs::write(s.data_folder().join("lookup.toml"), SOURCES_OFF).unwrap();
+    let first = s.write("one.txt", "0".repeat(64));
+    s.run(&["import-hashes", &first, "--name", "one"]);
+    assert_eq!(s.run(&["check"]).0, 0);
+    let second = s.write("two.csv", format!("\"x\", \"{sha256}\"\n"));
+    s.run(&["import-hashes", &second, "--name", "two"]);
+    let (code, out) = s.run(&["check"]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("late.sh"), "{out}");
+    assert_eq!(s.run(&["check"]).1, "0 looked up.\n");
+}
+
+#[test]
+fn an_unusable_list_fails_loudly() {
+    let s = setup();
+    let list = s.write("md5.txt", "d41d8cd98f00b204e9800998ecf8427e\n");
+    let (code, out) = s.run(&["import-hashes", &list, "--name", "md5"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (1, "0 hashes added, 1 lines rejected.\n")
+    );
+}
