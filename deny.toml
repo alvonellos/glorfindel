@@ -1,0 +1,46 @@
+# Which dependencies are acceptable. Checked on every pull request by cargo-deny.
+# Added 2026-12-31 (Claude, for alvonellos).
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Any published vulnerability, or a crate nobody maintains, fails the build.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Glorfindel is in the public domain (Unlicense). Only licences that let people
+# keep using it that way are allowed.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+]
+
+[bans]
+# Two versions of one crate are common in a large tree and only cost space.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
