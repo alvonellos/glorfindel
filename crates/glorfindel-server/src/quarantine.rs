@@ -4,7 +4,7 @@
 //! the ids in a request a person confirmed.
 // 2026-12-31 Claude (for alvonellos): the safety checks live in
 // glorfindel-quarantine; this only connects them to the API.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
@@ -12,13 +12,14 @@ use std::time::Duration;
 use glorfindel_api::{ApplyRequest, ApplyResult, BackendError, QuarantineAction, QuarantineItem};
 use glorfindel_core::{ledger::Event as Fact, paths::encode};
 use glorfindel_quarantine::{
-    Action, AuditEvent, AuditLog, Confirmation, Engine, Error, Finding, Item, Protection, Store,
+    Action, AuditEvent, AuditLog, Confirmation, Engine, Error, Finding, Item, Protection, State,
+    Store, sha256_file,
 };
 
 use crate::{Msg, locked};
 
 /// Detected files brought into the list at once.
-pub(crate) const MAX_FLAGGED: usize = 5000;
+pub(crate) const MAX_FLAGGED: usize = 10_000;
 
 /// How long to wait for the ledger before giving up on an action.
 const LEDGER_WAIT: Duration = Duration::from_secs(10);
@@ -73,18 +74,34 @@ fn internal(e: impl std::fmt::Display) -> BackendError {
     BackendError::Internal(e.to_string())
 }
 
+/// Whether the file that was judged is still where it was: `None` if it is,
+/// otherwise `"gone"` or `"changed"`. The same rule as `glorfindel remediate`.
+fn moved_on(path: &Path, sha256: &str) -> Option<&'static str> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("gone"),
+        Ok(meta) if !meta.is_file() => Some("changed"),
+        // A file that can't be read is still a problem, so keep it listed.
+        _ => sha256_file(path)
+            .is_ok_and(|now| now != sha256)
+            .then_some("changed"),
+    }
+}
+
 fn item(i: Item) -> QuarantineItem {
+    let gone = (i.state == State::Flagged)
+        .then(|| moved_on(&i.path, &i.sha256))
+        .flatten();
     QuarantineItem {
         id: i.id,
         path: i.path.to_string_lossy().into_owned(),
         sha256: i.sha256,
         selected: i.selected,
         state: match i.state {
-            glorfindel_quarantine::State::Flagged => "flagged",
-            glorfindel_quarantine::State::InProgress => "in_progress",
-            glorfindel_quarantine::State::Quarantined => "quarantined",
-            glorfindel_quarantine::State::Restored => "restored",
-            glorfindel_quarantine::State::Purged => "purged",
+            State::Flagged => gone.unwrap_or("flagged"),
+            State::InProgress => "in_progress",
+            State::Quarantined => "quarantined",
+            State::Restored => "restored",
+            State::Purged => "purged",
         }
         .into(),
         source: i.source,
@@ -120,33 +137,37 @@ impl Quarantine {
         task(&engine)
     }
 
-    /// Finishes anything a crash or power cut interrupted.
-    pub(crate) fn recover(&self, ledger: &mpsc::Sender<Msg>) {
-        let store = locked(&self.store);
-        if let Err(e) = self.with(&store, ledger, |engine| engine.recover()) {
-            eprintln!("glorfindel-server: quarantine recovery: {e}");
-        }
-    }
-
     pub(crate) fn list(
         &self,
         found: &[Finding],
         ledger: &mpsc::Sender<Msg>,
     ) -> Result<Vec<QuarantineItem>, BackendError> {
         let store = locked(&self.store);
-        let known: BTreeSet<i64> = store
-            .list()
-            .map_err(internal)?
+        let before = store.list().map_err(internal)?;
+        let known: BTreeSet<i64> = before.iter().map(|i| i.id).collect();
+        let states: HashMap<(&Path, &str), State> = before
             .iter()
-            .map(|i| i.id)
+            .map(|i| ((i.path.as_path(), i.sha256.as_str()), i.state))
             .collect();
+        let mut relisted = BTreeSet::new();
         for finding in found {
-            store.flag(finding).map_err(internal)?;
+            let state = states.get(&(finding.path.as_path(), finding.sha256.as_str()));
+            let fresh = matches!(state, None | Some(State::Purged));
+            // The index remembers a file until the next scan, even after it was
+            // moved or deleted. Only list, or list again, what is really there.
+            if fresh && moved_on(&finding.path, &finding.sha256).is_some() {
+                continue;
+            }
+            if let Some(id) = store.flag(finding).map_err(internal)?
+                && fresh
+            {
+                relisted.insert(id);
+            }
         }
         let rows = store.list().map_err(internal)?;
         let new: Vec<Fact> = rows
             .iter()
-            .filter(|i| !known.contains(&i.id))
+            .filter(|i| !known.contains(&i.id) || relisted.contains(&i.id))
             .map(|i| fact(i, "flagged", ""))
             .collect();
         if !new.is_empty() {
@@ -173,18 +194,47 @@ impl Quarantine {
     ) -> Result<Vec<ApplyResult>, BackendError> {
         let store = locked(&self.store);
         let ok = Confirmation::by_user(request.ids.iter().copied());
+        let repaired = match request.action {
+            QuarantineAction::Recover => self.recover(&store, &request.ids, ledger)?,
+            _ => Vec::new(),
+        };
         let results = request.ids.iter().map(|&id| {
-            let outcome = self.with(&store, ledger, |engine| match request.action {
-                QuarantineAction::Quarantine => engine.quarantine(id, &ok),
-                QuarantineAction::Restore => engine.restore(id, &ok),
-                QuarantineAction::Purge => engine.purge(id, &ok),
-            });
-            ApplyResult {
-                id,
-                error: outcome.err().map(|e| e.to_string()),
-            }
+            let error = match request.action {
+                QuarantineAction::Recover => (!repaired.contains(&id))
+                    .then(|| "could not be repaired; look at the files by hand".into()),
+                action => self
+                    .with(&store, ledger, |engine| match action {
+                        QuarantineAction::Restore => engine.restore(id, &ok),
+                        QuarantineAction::Purge => engine.purge(id, &ok),
+                        _ => engine.quarantine(id, &ok),
+                    })
+                    .err()
+                    .map(|e| e.to_string()),
+            };
+            ApplyResult { id, error }
         });
         Ok(results.collect())
+    }
+
+    /// Finishes moves that a crash or power cut interrupted. The repair covers
+    /// all of them, so the person must have confirmed every one.
+    fn recover(
+        &self,
+        store: &Store,
+        confirmed: &[i64],
+        ledger: &mpsc::Sender<Msg>,
+    ) -> Result<Vec<i64>, BackendError> {
+        let rows = store.list().map_err(internal)?;
+        let unseen = rows
+            .iter()
+            .any(|i| i.state == State::InProgress && !confirmed.contains(&i.id));
+        if unseen {
+            return Err(BackendError::Conflict(
+                "confirm every interrupted item; nothing was changed".into(),
+            ));
+        }
+        self.with(store, ledger, |engine| engine.recover())
+            .map_err(internal)
     }
 
     fn checklist_file(&self) -> PathBuf {
