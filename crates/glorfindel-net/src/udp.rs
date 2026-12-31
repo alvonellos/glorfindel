@@ -15,6 +15,7 @@ use crate::{
     seal::{MAX_PACKET, Sealer},
     store::StateStore,
 };
+use socket2::SockRef;
 use std::{
     collections::BTreeMap,
     io,
@@ -63,6 +64,29 @@ impl Discovery {
 /// Most packets handled after the wait in one [`Runner::step`].
 const MAX_DRAIN: usize = 256;
 
+/// Lets a socket broadcast and send packets of any size up to [`MAX_PACKET`].
+///
+/// NOTE(2026-12-31, Claude): a Mac refuses packets over 9216 bytes unless the
+/// send buffer is larger. A vote carries the day's request log, so on a busy day
+/// it can be bigger than that, and the Mac's vote would be lost without a word.
+/// Found by the first test run on a Mac.
+///
+/// ```
+/// let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+/// glorfindel_net::udp::prepare(&socket)?;
+/// let largest = vec![0; glorfindel_net::seal::MAX_PACKET];
+/// socket.send_to(&largest, socket.local_addr()?)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn prepare(socket: &UdpSocket) -> io::Result<()> {
+    socket.set_broadcast(true)?;
+    let options = SockRef::from(socket);
+    if options.send_buffer_size()? < 2 * MAX_PACKET {
+        options.set_send_buffer_size(2 * MAX_PACKET)?;
+    }
+    Ok(())
+}
+
 /// Drives a [`Node`] over a socket.
 pub struct Runner<S: StateStore, C: HashCache, K: Sealer> {
     /// The state machine, for status updates and lookups.
@@ -89,7 +113,7 @@ impl<S: StateStore, C: HashCache, K: Sealer> Runner<S, C, K> {
         broadcast: Vec<SocketAddr>,
         started: Instant,
     ) -> io::Result<Self> {
-        socket.set_broadcast(true)?;
+        prepare(&socket)?;
         Ok(Runner {
             node,
             sealer,
@@ -246,7 +270,7 @@ pub fn join(
     invite: &Invite,
     wait: Duration,
 ) -> io::Result<Option<Roster>> {
-    socket.set_broadcast(true)?;
+    prepare(socket)?;
     let deadline = Instant::now() + wait;
     let datagram = request.to_datagram();
     let mut buffer = vec![0; MAX_PACKET];

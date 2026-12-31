@@ -3,7 +3,11 @@
 //! fiftyfold, but left roomy because unoptimised signature checks are slow.
 
 use glorfindel_net::{
-    identity::Identity, pairing::Invite, prelude::*, seal::SignedCipher, udp::Runner,
+    identity::Identity,
+    pairing::Invite,
+    prelude::*,
+    seal::{MAX_PACKET, SignedCipher},
+    udp::{Runner, prepare},
 };
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -140,8 +144,22 @@ fn junk_on_the_port_is_ignored() {
     let mut runs = cluster(3);
     let target = runs[0].local_addr().unwrap();
     let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    prepare(&attacker).unwrap();
     for size in [0, 1, 4, 100, 60_000] {
         attacker.send_to(&vec![0x47; size], target).unwrap();
     }
     drive(&mut runs, |r, _| leaders(r) == [0]);
+}
+
+#[test]
+fn the_largest_packet_arrives_whole() {
+    let [from, to] = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+    prepare(&from).unwrap();
+    to.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let packet: Vec<u8> = (0..MAX_PACKET).map(|i| i as u8).collect();
+    let sent = from.send_to(&packet, to.local_addr().unwrap()).unwrap();
+    assert_eq!(sent, MAX_PACKET);
+    let mut buffer = vec![0; MAX_PACKET];
+    let (n, _) = to.recv_from(&mut buffer).unwrap();
+    assert!(buffer[..n] == packet[..]);
 }
