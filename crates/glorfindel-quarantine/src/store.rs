@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::model::{Error, Finding, Item, State, Verdict};
 
@@ -26,9 +26,9 @@ CREATE TABLE IF NOT EXISTS remediation (
   vault_raw   BLOB,
   last_error  TEXT,
   flagged_at  INTEGER NOT NULL,
-  updated_at  INTEGER NOT NULL,
-  UNIQUE (path_raw, sha256)
-);";
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remediation_file ON remediation (path_raw, sha256);";
 
 const COLUMNS: &str =
     "id, path_raw, sha256, selected, state, source, reason, staged_raw, vault_raw, last_error";
@@ -57,61 +57,84 @@ impl Store {
 
     /// Record a verdict and return the row id if the file is listed.
     ///
-    /// `Bad` ticks the box. A box the user unticked stays unticked, unless a
-    /// `Suspicious` file is later judged `Bad` for the first time. `Good`
-    /// unticks every flagged row with that digest.
+    /// * `Bad` ticks the box. A box the user unticked stays unticked, unless a
+    ///   `Suspicious` file is judged `Bad` for the first time.
+    /// * `Good` and `Unknown` change nothing. One source saying "clean" must not
+    ///   be able to hide what another source called bad.
+    /// * A file that reappears where one was quarantined or purged gets a new,
+    ///   ticked row. The old row keeps its vault copy.
+    /// * A file the user restored comes back into the list unticked.
     pub fn flag(&self, f: &Finding) -> Result<Option<i64>, Error> {
         if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::BadDigest(f.sha256.clone()));
         }
-        let selected = match f.verdict {
-            Verdict::Bad => true,
-            Verdict::Suspicious => false,
-            Verdict::Unknown => return Ok(None),
-            Verdict::Good => {
-                self.conn.execute(
-                    "UPDATE remediation SET selected = 0, updated_at = ?2
-                     WHERE sha256 = ?1 AND state = 'flagged'",
-                    params![f.sha256, now()],
-                )?;
-                return Ok(None);
-            }
+        let (selected, label) = match f.verdict {
+            Verdict::Bad => (true, "bad"),
+            Verdict::Suspicious => (false, "suspicious"),
+            Verdict::Good | Verdict::Unknown => return Ok(None),
         };
         let raw = encode_path(&f.path);
-        // `bad_seen` is implied by the reason prefix, so no extra column.
-        let reason = if selected {
-            format!("bad: {}", f.reason)
-        } else {
-            format!("suspicious: {}", f.reason)
+        let reason = format!("{label}: {}", f.reason);
+        // Immediate: two scanners must not both insert a row for one file.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let latest: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, state FROM remediation WHERE path_raw = ?1 AND sha256 = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![raw, f.sha256],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let id = match latest {
+            Some((id, state)) if state == "restored" => {
+                tx.execute(
+                    "UPDATE remediation SET state = 'flagged', selected = 0, source = ?2,
+                     reason = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![
+                        id,
+                        f.source,
+                        format!("bad: restored earlier; {}", f.reason),
+                        now()
+                    ],
+                )?;
+                id
+            }
+            Some((id, state)) if state == "flagged" || state == "in_progress" => {
+                tx.execute(
+                    "UPDATE remediation SET
+                       selected = CASE
+                         WHEN ?2 AND reason LIKE 'suspicious:%' THEN 1 ELSE selected END,
+                       source = ?3,
+                       reason = CASE WHEN reason LIKE 'bad:%' THEN reason ELSE ?4 END,
+                       updated_at = ?5
+                     WHERE id = ?1",
+                    params![id, selected, f.source, reason, now()],
+                )?;
+                id
+            }
+            // Quarantined or purged, and nothing is there now: an old verdict
+            // being replayed, not a new file.
+            Some((id, _)) if std::fs::symlink_metadata(&f.path).is_err() => id,
+            _ => {
+                tx.execute(
+                    "INSERT INTO remediation
+                       (path, path_raw, sha256, selected, state, source, reason,
+                        flagged_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'flagged', ?5, ?6, ?7, ?7)",
+                    params![
+                        f.path.to_string_lossy(),
+                        raw,
+                        f.sha256,
+                        selected,
+                        f.source,
+                        reason,
+                        now()
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            }
         };
-        self.conn.execute(
-            "INSERT INTO remediation
-               (path, path_raw, sha256, selected, state, source, reason, flagged_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'flagged', ?5, ?6, ?7, ?7)
-             ON CONFLICT (path_raw, sha256) DO UPDATE SET
-               selected = CASE
-                 WHEN state = 'purged' THEN excluded.selected
-                 WHEN excluded.selected = 1 AND reason LIKE 'suspicious:%' THEN 1
-                 ELSE selected END,
-               state = CASE WHEN state = 'purged' THEN 'flagged' ELSE state END,
-               source = excluded.source,
-               reason = CASE WHEN reason LIKE 'bad:%' THEN reason ELSE excluded.reason END,
-               updated_at = excluded.updated_at",
-            params![
-                f.path.to_string_lossy(),
-                raw,
-                f.sha256,
-                selected,
-                f.source,
-                reason,
-                now()
-            ],
-        )?;
-        let id = self.conn.query_row(
-            "SELECT id FROM remediation WHERE path_raw = ?1 AND sha256 = ?2",
-            params![raw, f.sha256],
-            |r| r.get(0),
-        )?;
+        tx.commit()?;
         Ok(Some(id))
     }
 
@@ -295,13 +318,12 @@ mod tests {
     }
 
     #[test]
-    fn good_unticks_every_copy() {
+    fn good_changes_nothing() {
         let s = Store::open_in_memory().unwrap();
         s.flag(&finding("/a", Verdict::Bad)).unwrap();
         s.flag(&finding("/b", Verdict::Bad)).unwrap();
         s.flag(&finding("/a", Verdict::Good)).unwrap();
-        assert!(s.pending().unwrap().is_empty());
-        assert_eq!(s.list().unwrap().len(), 2);
+        assert_eq!(s.pending().unwrap().len(), 2);
     }
 
     #[test]

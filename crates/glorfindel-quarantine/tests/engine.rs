@@ -265,9 +265,10 @@ fn a_file_that_comes_back_after_purge_is_flagged_again() {
     engine.quarantine(id, &yes(id)).unwrap();
     engine.purge(id, &yes(id)).unwrap();
     fs::write(&p, b"x").unwrap();
-    assert_eq!(lab.flag(&p, sha256_file(&p).unwrap()), id);
-    assert_eq!(lab.state(id), State::Flagged);
-    assert!(lab.store.get(id).unwrap().selected);
+    let again = lab.flag(&p, sha256_file(&p).unwrap());
+    assert_ne!(again, id);
+    assert_eq!(lab.state(id), State::Purged);
+    assert!(lab.store.get(again).unwrap().selected);
 }
 
 #[test]
@@ -358,7 +359,8 @@ fn recover_undoes_a_move_that_stopped_before_removal() {
     let lab = Lab::new();
     let (p, id) = lab.file("a", b"x");
     let engine = lab.engine();
-    let (staged, sealed) = (lab.root().join(".a.tmp"), lab.root().join("vault/partial"));
+    let staged = lab.root().join(format!(".a.glorfindel-{id}"));
+    let sealed = lab.root().join(format!("vault/{id}-partial"));
     fs::rename(&p, &staged).unwrap();
     fs::write(&sealed, b"half").unwrap();
     crash(&lab, id, &staged, &sealed);
@@ -373,10 +375,15 @@ fn recover_completes_a_move_that_already_removed_the_original() {
     let lab = Lab::new();
     let (p, id) = lab.file("a", b"x");
     let engine = lab.engine();
-    let sealed = lab.root().join("vault/done");
+    let sealed = lab.root().join(format!("vault/{id}-done"));
     fs::remove_file(&p).unwrap();
     fs::write(&sealed, b"whole").unwrap();
-    crash(&lab, id, &lab.root().join(".a.tmp"), &sealed);
+    crash(
+        &lab,
+        id,
+        &lab.root().join(format!(".a.glorfindel-{id}")),
+        &sealed,
+    );
     engine.recover().unwrap();
     assert_eq!(lab.state(id), State::Quarantined);
 }
@@ -390,8 +397,8 @@ fn recover_resets_a_move_that_never_started_and_ignores_the_rest() {
     crash(
         &lab,
         id,
-        &lab.root().join("no"),
-        &lab.root().join("vault/no"),
+        &lab.root().join(format!(".a.glorfindel-{id}")),
+        &lab.root().join(format!("vault/{id}-no")),
     );
     engine.recover().unwrap();
     assert_eq!(lab.state(id), State::Flagged);
@@ -496,17 +503,17 @@ fn ticking_a_restored_file_allows_quarantine_again() {
 }
 
 #[test]
-fn an_old_vault_entry_is_never_reused_or_deleted() {
+fn an_old_vault_entry_is_left_alone_and_does_not_block() {
     let lab = Lab::new();
     let (p, id) = lab.file("a", b"x");
     let engine = lab.engine();
     let digest = sha256_file(&p).unwrap();
     let old = lab.root().join(format!("vault/{id}-{digest}.quarantine"));
     fs::write(&old, b"older copy").unwrap();
-    let err = engine.quarantine(id, &yes(id)).unwrap_err();
-    assert!(matches!(err, Error::WouldOverwrite(_)), "{err}");
+    engine.quarantine(id, &yes(id)).unwrap();
     assert_eq!(fs::read(old).unwrap(), b"older copy");
-    assert!(p.exists());
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(fs::read(p).unwrap(), b"x");
 }
 
 #[test]
@@ -532,12 +539,13 @@ fn recover_skips_a_blocked_item_and_repairs_the_others() {
     let (a, x) = lab.file("a", b"1");
     let (b, y) = lab.file("b", b"2");
     let engine = lab.engine();
-    let (sa, sb) = (lab.root().join(".a.tmp"), lab.root().join(".b.tmp"));
+    let sa = lab.root().join(format!(".a.glorfindel-{x}"));
+    let sb = lab.root().join(format!(".b.glorfindel-{y}"));
     fs::rename(&a, &sa).unwrap();
     fs::rename(&b, &sb).unwrap();
     fs::write(&a, b"someone new").unwrap();
-    crash(&lab, x, &sa, &lab.root().join("vault/a"));
-    crash(&lab, y, &sb, &lab.root().join("vault/b"));
+    crash(&lab, x, &sa, &lab.root().join(format!("vault/{x}-a")));
+    crash(&lab, y, &sb, &lab.root().join(format!("vault/{y}-b")));
     assert_eq!(engine.recover().unwrap(), [y]);
     assert_eq!(lab.state(x), State::InProgress);
     assert_eq!(fs::read(&sa).unwrap(), b"1");
@@ -587,4 +595,132 @@ fn unsigned_files_are_quarantined_as_before() {
     let engine = lab.engine().with_trust(Answer(Some(false)));
     engine.quarantine(id, &yes(id)).unwrap();
     assert!(!p.exists());
+}
+
+#[test]
+fn a_reinfection_after_quarantine_is_shown_and_ticked() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    engine.quarantine(id, &yes(id)).unwrap();
+    fs::write(&p, b"x").unwrap();
+    let again = lab.flag(&p, sha256_file(&p).unwrap());
+    assert_ne!(again, id, "the first copy keeps its own vault entry");
+    assert_eq!(lab.state(id), State::Quarantined);
+    assert_eq!(lab.store.pending().unwrap()[0].id, again);
+    engine.quarantine(again, &yes(again)).unwrap();
+    assert_eq!(lab.vault_count(), 2);
+}
+
+#[test]
+fn replaying_an_old_verdict_for_a_gone_file_adds_nothing() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let digest = sha256_file(&p).unwrap();
+    lab.engine().quarantine(id, &yes(id)).unwrap();
+    assert_eq!(lab.flag(&p, digest), id);
+    assert_eq!(lab.store.list().unwrap().len(), 1);
+    assert_eq!(lab.state(id), State::Quarantined);
+}
+
+#[test]
+fn a_restored_file_judged_bad_again_is_shown_but_not_ticked() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    engine.quarantine(id, &yes(id)).unwrap();
+    engine.restore(id, &yes(id)).unwrap();
+    assert_eq!(lab.flag(&p, sha256_file(&p).unwrap()), id);
+    assert_eq!(lab.state(id), State::Flagged);
+    assert!(!lab.store.get(id).unwrap().selected);
+}
+
+#[test]
+fn one_sources_good_verdict_cannot_untick_a_bad_file() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let digest = sha256_file(&p).unwrap();
+    for source in ["test", "someone-else"] {
+        let good = Finding::new(&p, digest.clone(), Verdict::Good, source, "clean");
+        assert_eq!(lab.store.flag(&good).unwrap(), None);
+    }
+    assert!(lab.store.get(id).unwrap().selected);
+}
+
+#[test]
+fn a_refused_restore_creates_no_folders() {
+    let lab = Lab::new();
+    fs::create_dir(lab.root().join("sub")).unwrap();
+    let (p, id) = lab.file("sub/a", b"x");
+    lab.engine().quarantine(id, &yes(id)).unwrap();
+    fs::remove_dir(lab.root().join("sub")).unwrap();
+    let guarded = Engine::new(
+        &lab.store,
+        lab.root().join("vault"),
+        Protection::none().and(lab.root().join("sub")),
+        &lab.audit,
+    )
+    .unwrap();
+    let refused = guarded.restore(id, &yes(id));
+    assert!(matches!(refused, Err(Error::Protected(_))));
+    assert!(!p.parent().unwrap().exists());
+}
+
+#[test]
+fn recover_removes_the_orphan_copy_so_quarantine_still_works() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    let digest = sha256_file(&p).unwrap();
+    let orphan = lab.root().join(format!("vault/{id}-{digest}.quarantine"));
+    fs::write(&orphan, b"half").unwrap();
+    crash(
+        &lab,
+        id,
+        &lab.root().join(format!(".a.glorfindel-{id}")),
+        &orphan,
+    );
+    engine.recover().unwrap();
+    assert!(!orphan.exists());
+    engine.quarantine(id, &yes(id)).unwrap();
+}
+
+#[test]
+fn recover_never_touches_files_a_tampered_row_points_at() {
+    let lab = Lab::new();
+    let (_, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    let victim = lab.root().join("victim");
+    fs::write(&victim, b"v").unwrap();
+    // As the vault copy, then as the temporary name.
+    crash(
+        &lab,
+        id,
+        &lab.root().join(format!(".a.glorfindel-{id}")),
+        &victim,
+    );
+    assert!(engine.recover().unwrap().is_empty());
+    crash(&lab, id, &victim, &lab.root().join("vault/none"));
+    assert!(engine.recover().unwrap().is_empty());
+    assert_eq!(fs::read(&victim).unwrap(), b"v");
+}
+
+#[test]
+fn recover_keeps_the_copy_when_something_else_took_its_place() {
+    let lab = Lab::new();
+    let (p, id) = lab.file("a", b"x");
+    let engine = lab.engine();
+    engine.quarantine(id, &yes(id)).unwrap();
+    let sealed = lab.store.get(id).unwrap().vault_path.unwrap();
+    // Crash after removal but before the row was finished, then a new file.
+    fs::write(&p, b"different").unwrap();
+    crash(
+        &lab,
+        id,
+        &lab.root().join(format!(".a.glorfindel-{id}")),
+        &sealed,
+    );
+    engine.recover().unwrap();
+    assert!(sealed.exists());
+    assert_eq!(lab.state(id), State::Quarantined);
 }
