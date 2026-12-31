@@ -37,6 +37,7 @@ fn pretend(path: &str, seed: u8, verdict: Verdict, detail: &str) -> FileRecord {
             detail: detail.to_string(),
         }],
         node: "local".to_string(),
+        ..FileRecord::default()
     }
 }
 
