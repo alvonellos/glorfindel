@@ -1427,11 +1427,15 @@ dependencies = [
 name = "glorfindel"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "glorfindel-core",
  "glorfindel-lookup",
+ "glorfindel-net",
+ "postcard",
  "rpassword",
  "rusqlite",
+ "sysinfo",
  "tempfile",
  "ureq",
 ]

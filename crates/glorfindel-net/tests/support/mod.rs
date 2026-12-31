@@ -91,7 +91,14 @@ impl Sim {
             queue: Vec::new(),
             rng: Rng::new(seed),
         };
+        // An established cluster: every member has already seen every other.
         for i in 0..n {
+            let activated = Some(sim.roster.digest());
+            let state = Durable {
+                activated,
+                ..Durable::default()
+            };
+            sim.stores[i].save(&state).unwrap();
             sim.start(i);
         }
         sim

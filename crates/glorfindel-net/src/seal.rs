@@ -10,6 +10,7 @@
 //! touching the election.
 
 use crate::{
+    cert::Certificate,
     identity::{Identity, NodeId, verify},
     message::{Envelope, Message},
     roster::Roster,
@@ -44,6 +45,9 @@ pub enum SealError {
     /// Already seen, or older than the replay window.
     #[error("replayed packet")]
     Replay,
+    /// The sender's certificate is out of date or from the future.
+    #[error("certificate expired or not yet valid")]
+    Expired,
     /// Would not fit in one datagram.
     #[error("message too large")]
     TooLarge,
@@ -62,7 +66,7 @@ pub trait Sealer {
 
 #[derive(Serialize, Deserialize)]
 struct Body {
-    from: NodeId,
+    certificate: Certificate,
     to: NodeId,
     boot: u64,
     seq: u64,
@@ -116,6 +120,9 @@ impl Window {
 /// The default [`Sealer`].
 pub struct SignedCipher {
     identity: Identity,
+    /// The short-lived key that signs packets, and its certificate.
+    session: Option<(Identity, Certificate)>,
+    clock: fn() -> u64,
     cipher: XChaCha20Poly1305,
     roster: Roster,
     boot: u64,
@@ -128,6 +135,8 @@ impl SignedCipher {
     pub fn new(identity: Identity, cluster_key: [u8; 32], roster: Roster, boot: u64) -> Self {
         SignedCipher {
             identity,
+            session: None,
+            clock: system_ms,
             cipher: XChaCha20Poly1305::new(&cluster_key.into()),
             roster,
             boot,
@@ -135,6 +144,35 @@ impl SignedCipher {
             windows: BTreeMap::new(),
         }
     }
+
+    /// Replaces the wall clock, for tests.
+    pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The current session key, renewed when half its life has passed.
+    fn session(&mut self) -> Result<(Identity, Certificate), SealError> {
+        let now = (self.clock)();
+        let fresh = self.session.take().filter(|(_, c)| !c.due_for_renewal(now));
+        let pair = match fresh {
+            Some(pair) => pair,
+            None => {
+                let seed = Identity::random_seed().map_err(|_| SealError::NoRandom)?;
+                let key = Identity::from_seed(seed);
+                let certificate = Certificate::issue(&self.identity, key.id(), now);
+                (key, certificate)
+            }
+        };
+        self.session = Some(pair.clone());
+        Ok(pair)
+    }
+}
+
+fn system_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn signed_bytes(body: &[u8]) -> Vec<u8> {
@@ -144,8 +182,9 @@ fn signed_bytes(body: &[u8]) -> Vec<u8> {
 impl Sealer for SignedCipher {
     fn seal(&mut self, envelope: &Envelope) -> Result<Vec<u8>, SealError> {
         self.seq += 1;
+        let (session, certificate) = self.session()?;
         let body = postcard::to_stdvec(&Body {
-            from: self.identity.id(),
+            certificate,
             to: envelope.to,
             boot: self.boot,
             seq: self.seq,
@@ -153,7 +192,7 @@ impl Sealer for SignedCipher {
             message: postcard::to_stdvec(&envelope.message).map_err(|_| SealError::TooLarge)?,
         })
         .map_err(|_| SealError::TooLarge)?;
-        let sig = self.identity.sign(&signed_bytes(&body)).to_vec();
+        let sig = session.sign(&signed_bytes(&body)).to_vec();
         let plain = postcard::to_stdvec(&Signed { body, sig }).map_err(|_| SealError::TooLarge)?;
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(|_| SealError::NoRandom)?;
@@ -193,11 +232,17 @@ impl Sealer for SignedCipher {
         let signed: Signed = postcard::from_bytes(&plain).map_err(|_| SealError::Unreadable)?;
         let body: Body = postcard::from_bytes(&signed.body).map_err(|_| SealError::Unreadable)?;
         let sig: [u8; 64] = signed.sig.try_into().map_err(|_| SealError::Forged)?;
-        if self.roster.get(body.from).is_none()
-            || body.from == self.identity.id()
-            || !verify(body.from, &signed_bytes(&signed.body), &sig)
+        let certificate = &body.certificate;
+        let from = certificate.subject;
+        if self.roster.get(from).is_none()
+            || from == self.identity.id()
+            || !certificate.authentic()
+            || !verify(certificate.session, &signed_bytes(&signed.body), &sig)
         {
             return Err(SealError::Forged);
+        }
+        if !certificate.valid_at((self.clock)()) {
+            return Err(SealError::Expired);
         }
         if body.roster != self.roster.digest() {
             return Err(SealError::RosterMismatch);
@@ -210,14 +255,14 @@ impl Sealer for SignedCipher {
         // Checked last so that only authentic packets move the window.
         if !self
             .windows
-            .entry(body.from)
+            .entry(from)
             .or_default()
             .accept(body.boot, body.seq)
         {
             return Err(SealError::Replay);
         }
         Ok((
-            body.from,
+            from,
             Envelope {
                 to: body.to,
                 message,
