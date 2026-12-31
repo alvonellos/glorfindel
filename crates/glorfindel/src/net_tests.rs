@@ -227,3 +227,131 @@ fn hex_round_trips_and_no_source_means_clean() {
     }
     assert!(speed() > 0);
 }
+
+/// Every outside source off, so that nothing leaves this computer.
+fn offline(folder: &Path) {
+    let off = "enabled = false\nlimit = { per_minute = 1, per_day = 1 }\n";
+    let settings = format!("[virustotal]\n{off}[circl]\n{off}[malwarebazaar]\n{off}");
+    std::fs::write(folder.join("lookup.toml"), settings).unwrap();
+}
+
+#[test]
+fn the_real_judge_uses_the_local_lists_and_records_the_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    offline(folder.path());
+    let record = waiting(folder.path()).remove(0);
+    let judge = sources(folder.path().to_owned());
+    assert_eq!(judge(&record), Ok(Verdict::Unknown));
+
+    let list = folder.path().join("bad.txt");
+    std::fs::write(&list, hex(&record.sha256)).unwrap();
+    crate::check::import_hashes(folder.path(), &list, "mine", &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(judge(&record), Ok(Verdict::Malicious));
+    let store = Store::open(folder.path()).unwrap();
+    let opinions = store.index.opinions(&hex(&record.sha256)).unwrap();
+    assert!(opinions.iter().any(|o| o.state == State::Malicious));
+}
+
+#[test]
+fn the_real_judge_reports_broken_settings() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    let record = waiting(folder.path()).remove(0);
+    std::fs::write(folder.path().join("lookup.toml"), "not settings").unwrap();
+    assert!(sources(folder.path().to_owned())(&record).is_err());
+}
+
+/// Runs a lone computer whose lookups go through `judge`; returns its log.
+fn run_alone(judge: Judge) -> String {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    init(folder.path());
+    let options = Options {
+        link: link(free_port(), &[free_port()]),
+        seconds: Some(6),
+        snmp: None,
+        quick: true,
+    };
+    let (mut out, mut log) = (Vec::new(), Vec::new());
+    let home = Home(folder.path().join("net"));
+    take_part(
+        &home,
+        folder.path(),
+        options,
+        Some(judge),
+        &mut out,
+        &mut log,
+    )
+    .unwrap();
+    String::from_utf8(log).unwrap()
+}
+
+#[test]
+fn a_failed_lookup_is_logged_and_the_computer_carries_on() {
+    let log = run_alone(Arc::new(|_| Err("no answer".into())));
+    assert!(log.contains("Lookup failed: no answer"), "{log}");
+}
+
+#[test]
+fn a_crashed_lookup_is_logged_and_the_computer_carries_on() {
+    let log = run_alone(Arc::new(|_| panic!("deliberate, from a test")));
+    assert!(log.contains("Lookup stopped unexpectedly"), "{log}");
+}
+
+#[test]
+fn running_with_check_asks_the_configured_sources() {
+    let folder = tempfile::tempdir().unwrap();
+    scanned(folder.path());
+    init(folder.path());
+    offline(folder.path());
+    let (code, text) = command(
+        NetCommand::Run {
+            link: link(free_port(), &[free_port()]),
+            seconds: Some(5),
+            check: true,
+            snmp: None,
+            snmp_community: None,
+            quick: true,
+        },
+        folder.path(),
+    );
+    assert_eq!(code.unwrap(), 0, "{text}");
+    assert!(text.contains("now the server"), "{text}");
+    // Every source is off, so nothing is known and nothing went wrong.
+    assert!(!text.contains("Lookup"), "{text}");
+}
+
+#[test]
+fn adding_two_computers_says_how_to_share_the_final_list() {
+    let first = tempfile::tempdir().unwrap();
+    let code = init(first.path());
+    let port = free_port();
+    let path = first.path().to_owned();
+    let host = thread::spawn(move || {
+        let invite = NetCommand::Invite {
+            link: link(port, &[free_port()]),
+            seconds: 10,
+        };
+        command(invite, &path)
+    });
+    for name in ["laptop", "tablet"] {
+        let folder = tempfile::tempdir().unwrap();
+        let join = NetCommand::Join {
+            code: code.clone(),
+            name: name.into(),
+            link: link(free_port(), &[port]),
+            seconds: 5,
+        };
+        let (result, text) = command(join, folder.path());
+        assert_eq!(result.unwrap(), 0, "{name}: {text}");
+    }
+    let (result, text) = host.join().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(text.contains("2 computers added."), "{text}");
+    assert!(text.contains("Run `net join` again"), "{text}");
+    let members = Home(first.path().join("net")).roster().unwrap();
+    assert_eq!(members.members().len(), 3);
+}

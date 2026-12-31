@@ -1537,6 +1537,7 @@ dependencies = [
  "getrandom 0.3.4",
  "postcard",
  "serde",
+ "socket2",
  "thiserror 2.0.28",
 ]
 
@@ -1562,6 +1563,7 @@ dependencies = [
  "glorfindel-api",
  "glorfindel-core",
  "glorfindel-quarantine",
+ "rusqlite",
  "serde_json",
  "sysinfo",
  "tempfile",

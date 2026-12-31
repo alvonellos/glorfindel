@@ -13,3 +13,6 @@
   quarantine and checklist routes.
 - `flagged` is null instead of 0 when nothing is known; the `known_good`
   verdict is removed, because no source proves a file safe.
+- Quarantine follows `glorfindel remediate`: `recover` needs confirmation, a
+  file that is gone or changed is not offered, and it is not listed again
+  unless the same file is back.

@@ -46,3 +46,10 @@ fn refuses_to_send_the_token_to_another_computer() {
     assert_eq!(code, Some(2));
     assert!(stderr.contains("on this computer"), "{stderr}");
 }
+
+#[test]
+fn the_mock_server_fills_the_screen_over_the_real_api() {
+    let (code, stdout, stderr) = run(&["--mock", "--once"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout.lines().count(), 30);
+}

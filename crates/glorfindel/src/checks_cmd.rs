@@ -41,7 +41,19 @@ pub(crate) fn audit(
     known_bad: Option<&Path>,
     out: &mut dyn Write,
 ) -> Result<u8, Error> {
-    let report = collect::all(&roots()?, &SystemRunner, &read_ids(known_bad)?);
+    audit_with(&roots()?, &SystemRunner, json, known_bad, out)
+}
+
+/// `audit`, with the computer and the way commands are run passed in, so that
+/// tests never look at the real computer.
+fn audit_with(
+    roots: &Roots,
+    runner: &dyn CommandRunner,
+    json: bool,
+    known_bad: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<u8, Error> {
+    let report = collect::all(roots, runner, &read_ids(known_bad)?);
     let text = if json {
         serde_json::to_string_pretty(&report)
             .map_err(|e| Error::io("report", io::Error::other(e)))?
@@ -191,6 +203,73 @@ mod tests {
         assert!(text.contains("Firefox: removed"));
         let (_, text) = run(&roots, &data, false, true);
         assert!(text.contains("nothing was added"));
+    }
+
+    /// Every command fails, as it does without administrator rights.
+    struct Refused;
+
+    impl CommandRunner for Refused {
+        fn run(&self, _: &str, _: &[&str]) -> Result<String, String> {
+            Err("access denied".into())
+        }
+    }
+
+    #[test]
+    fn every_system_describes_its_own_changes() {
+        let (dir, mut roots) = sandbox();
+        for (os, expected) in [(Os::Windows, "registry HKLM"), (Os::Mac, "Safari: ")] {
+            roots.os = os;
+            let (code, text) = run(&roots, &dir.path().join("data"), false, false);
+            assert_eq!(code, 0);
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!dir.path().join("data").exists());
+    }
+
+    #[test]
+    fn a_refused_change_is_reported_as_a_failure() {
+        let (dir, mut roots) = sandbox();
+        roots.os = Os::Windows;
+        let mut out = Vec::new();
+        let data = dir.path().join("data");
+        let code = guard_with(&roots, &Refused, true, false, &data, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains("Chrome: failed: "), "{text}");
+        assert!(text.contains("Opera: by hand: "), "{text}");
+    }
+
+    #[test]
+    fn changes_already_made_are_left_alone() {
+        let (dir, roots) = sandbox();
+        run(&roots, &dir.path().join("first"), true, false);
+        let (code, text) = run(&roots, &dir.path().join("second"), true, false);
+        assert_eq!(code, 0);
+        assert!(text.contains("already set, left alone"), "{text}");
+    }
+
+    #[test]
+    fn audit_reports_as_text_or_json() {
+        let (_dir, roots) = sandbox();
+        let audit = |json| {
+            let mut out = Vec::new();
+            let code = audit_with(&roots, &Refused, json, None, &mut out).unwrap();
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (code, text) = audit(false);
+        assert!(text.contains("access denied"), "{text}");
+        let (same, json) = audit(true);
+        assert_eq!(code, same);
+        assert!(serde_json::from_str::<serde_json::Value>(&json).is_ok());
+    }
+
+    #[test]
+    fn a_missing_known_bad_list_stops_the_audit() {
+        let (dir, roots) = sandbox();
+        let missing = dir.path().join("missing");
+        let result = audit_with(&roots, &Refused, false, Some(&missing), &mut Vec::new());
+        assert!(result.is_err());
+        assert!(roots.home.is_absolute() && super::roots().unwrap().home.is_absolute());
     }
 
     #[test]

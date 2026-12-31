@@ -39,8 +39,12 @@ pub fn set_key(source: KeyedSource) -> Result<u8, Error> {
     };
     // Never taken from the command line, so it stays out of shell history.
     let raw = rpassword::prompt_password("API key: ").map_err(failed)?;
-    let key = ApiKey::new(&raw).map_err(failed)?;
-    KEYS.set(source, &key).map_err(failed)?;
+    store_key(source, &raw, &KEYS)
+}
+
+fn store_key(source: SourceId, raw: &str, keys: &dyn SecretStore) -> Result<u8, Error> {
+    let key = ApiKey::new(raw).map_err(failed)?;
+    keys.set(source, &key).map_err(failed)?;
     Ok(0)
 }
 
@@ -171,15 +175,15 @@ pub fn import_hashes(
 
 /// Upload one file to VirusTotal after the person at the keyboard agrees.
 pub fn upload(store: Store, file: &Path, out: &mut dyn Write) -> Result<io::Result<u8>, Error> {
-    if cfg!(feature = "fake-services") {
-        return Err(failed("this is a test build, which never uploads"));
-    }
     let input = io::stdin();
     // A script or a scheduled job can't consent.
     if !input.is_terminal() {
         return Err(failed(
             "upload only works when a person runs it in a terminal",
         ));
+    }
+    if cfg!(feature = "fake-services") {
+        return Err(failed("this is a test build, which never uploads"));
     }
     let key = KEYS
         .get(SourceId::VirusTotal)
@@ -245,6 +249,7 @@ fn upload_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glorfindel_lookup::secrets::SecretError;
 
     fn try_upload(contents: &str, typed: &str) -> (Result<u8, String>, String, u64) {
         let dir = tempfile::tempdir().unwrap();
@@ -261,6 +266,67 @@ mod tests {
             .map_err(|e| e.to_string());
         let recorded = Store::open(&data).unwrap().head().count;
         (code, String::from_utf8(out).unwrap(), recorded)
+    }
+
+    /// A credential store in memory. The real one belongs to the person.
+    #[derive(Default)]
+    struct Keys(Mutex<Vec<(SourceId, ApiKey)>>);
+
+    impl SecretStore for Keys {
+        fn get(&self, source: SourceId) -> Result<Option<ApiKey>, SecretError> {
+            let keys = self.0.lock().unwrap();
+            Ok(keys
+                .iter()
+                .find(|(s, _)| *s == source)
+                .map(|(_, k)| k.clone()))
+        }
+
+        fn set(&self, source: SourceId, key: &ApiKey) -> Result<(), SecretError> {
+            self.0.lock().unwrap().push((source, key.clone()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_key_is_checked_and_then_stored() {
+        let keys = Keys::default();
+        assert!(store_key(SourceId::VirusTotal, "", &keys).is_err());
+        assert!(keys.get(SourceId::VirusTotal).unwrap().is_none());
+        assert_eq!(store_key(SourceId::VirusTotal, "abc", &keys).unwrap(), 0);
+        let stored = keys.get(SourceId::VirusTotal).unwrap().unwrap();
+        assert_eq!(stored.expose(), "abc");
+        assert!(keys.get(SourceId::MalwareBazaar).unwrap().is_none());
+    }
+
+    #[test]
+    fn sources_without_a_key_are_named_and_nothing_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = "limit = { per_minute = 1, per_day = 1 }";
+        let settings = format!(
+            "[virustotal]\nenabled = true\n{limit}\n[malwarebazaar]\nenabled = true\n{limit}\n\
+             [circl]\nenabled = false\n{limit}\n"
+        );
+        std::fs::write(dir.path().join("lookup.toml"), settings).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut out = Vec::new();
+        let code = check(store, dir.path(), 10, &Keys::default(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code.unwrap(), 1, "{text}");
+        assert!(text.starts_with("0 looked up."), "{text}");
+        for name in ["virustotal", "malwarebazaar"] {
+            let hint = format!("{name}: no API key, run: glorfindel set-key {name}");
+            assert!(text.contains(&hint), "{text}");
+        }
+    }
+
+    #[test]
+    fn no_detections_is_never_called_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(detections(&store, &mut out).unwrap().unwrap(), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("does not mean the files are clean"), "{text}");
     }
 
     #[test]

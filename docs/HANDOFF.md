@@ -31,7 +31,8 @@ Read this first when taking over. Update it in the pull request that changes the
 ## Not proven yet
 
 - Nothing has run on a real Windows computer, only on GitHub's machines.
-- No scan of a million files has been timed.
+- Scanning is not fast yet: a GitHub Windows machine with 1.25 million files (157 GiB)
+  took 96 minutes the first time and 6 minutes the second.
 - No epoch has received a real public timestamp. The format matches the official tool.
 - Release signing has never run, because there is no certificate.
 
