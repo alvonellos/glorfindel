@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::hashing::{Digests, hex, ssdeep, unhex};
 use crate::ledger::{Entry, Event, Head, SkipReason};
 use crate::merkle;
-use crate::meta::{FileMeta, Millis};
+use crate::meta::{FileMeta, Millis, now};
 use crate::priority::{Tier, recency};
 use crate::verdict::{Opinion, State};
 use crate::{filetype, paths};
@@ -182,9 +182,15 @@ impl Index {
 
     /// Include more of the ledger, all or nothing.
     pub fn apply(&mut self, entries: &[(Head, Entry)]) -> Result<()> {
-        let Some((head, _)) = entries.last() else {
+        let (Some((first, _)), Some((head, _))) = (entries.first(), entries.last()) else {
             return Ok(());
         };
+        let known = self.head()?.map_or(0, |h| h.count);
+        if first.count != known + 1 {
+            return Err(Error::LedgerRolledBack {
+                reason: format!("record {} does not follow record {known}", first.count),
+            });
+        }
         let tx = self.db.transaction()?;
         for (_, entry) in entries {
             apply_one(&tx, entry)?;
@@ -284,7 +290,8 @@ impl Index {
     }
 
     /// The files to ask one outside source about, most urgent first.
-    /// Contents the source has already given an opinion on are not repeated.
+    /// Contents the source has never been asked about come first. After them come
+    /// those whose answer has grown old (see [`State::lasts`]).
     ///
     /// Only programs and scripts qualify, each content is listed once under its
     /// most urgent location, and contents that seem to hold a secret are left
@@ -295,18 +302,33 @@ impl Index {
         source: &str,
         limit: usize,
     ) -> Result<(Vec<FileRecord>, Vec<FileRecord>)> {
+        self.candidates_at(source, limit, now())
+    }
+
+    fn candidates_at(
+        &self,
+        source: &str,
+        limit: usize,
+        now: Millis,
+    ) -> Result<(Vec<FileRecord>, Vec<FileRecord>)> {
+        let mut lasts = String::new();
+        for state in State::ALL {
+            let name = serde_json::to_string(&state)?;
+            lasts += &format!(" WHEN '{name}' THEN {}", state.lasts());
+        }
         let list = |secret: bool| -> Result<Vec<FileRecord>> {
             let sql = format!(
                 "SELECT {FILE_COLUMNS} FROM file f JOIN content c ON c.id = f.content
-                 WHERE f.program = 1 AND c.secret = ?1 AND NOT EXISTS (
-                     SELECT 1 FROM verdict v WHERE v.sha256 = c.sha256 AND v.source = ?3)
+                 LEFT JOIN verdict v ON v.sha256 = c.sha256 AND v.source = ?3
+                 WHERE f.program = 1 AND c.secret = ?1
+                 AND (v.checked IS NULL OR ?4 - v.checked >= CASE v.state{lasts} ELSE 0 END)
                  AND NOT EXISTS (
                      SELECT 1 FROM file o WHERE o.content = f.content AND o.program = 1
                      AND (o.tier, -o.recency, o.id) < (f.tier, -f.recency, f.id))
-                 ORDER BY f.tier, f.recency DESC, f.id LIMIT ?2"
+                 ORDER BY v.checked IS NOT NULL, f.tier, f.recency DESC, f.id LIMIT ?2"
             );
             let mut statement = self.db.prepare_cached(&sql)?;
-            let rows = statement.query_map(params![secret, limit as i64, source], file_row)?;
+            let rows = statement.query_map(params![secret, limit as i64, source, now], file_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         };
         Ok((list(false)?, list(true)?))
@@ -522,12 +544,16 @@ fn apply_one(db: &Connection, entry: &Entry) -> Result<()> {
                 params![scan, entry.time, files, merkle_root],
             )?;
         }
+        // An older answer arriving late, for example from another computer, never
+        // replaces a newer one. No answer can be newer than its own record, or a
+        // wrong clock would keep it in place for good.
         Event::Verdict(opinion) => {
             db.prepare_cached(
                 "INSERT INTO verdict VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (sha256, source) DO UPDATE SET state = excluded.state,
                      detail = excluded.detail, license = excluded.license,
-                     checked = excluded.checked",
+                     checked = excluded.checked
+                 WHERE excluded.checked >= verdict.checked",
             )?
             .execute(params![
                 bytes(&opinion.sha256)?,
@@ -535,7 +561,7 @@ fn apply_one(db: &Connection, entry: &Entry) -> Result<()> {
                 serde_json::to_string(&opinion.state)?,
                 opinion.detail,
                 opinion.license,
-                opinion.checked
+                opinion.checked.min(entry.time)
             ])?;
         }
         Event::Request { source, .. } => {

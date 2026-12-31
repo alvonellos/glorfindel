@@ -1,16 +1,20 @@
-//! `glorfindel check` and `glorfindel set-key`: the only commands that talk to
-//! outside sources, and they send hashes, never files.
+//! The lookup commands. `check` sends hashes, never files. `upload` sends one
+//! file, and only after a person types their agreement.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use glorfindel_core::Error;
+use glorfindel_core::ledger::Event;
 use glorfindel_core::paths::display;
+use glorfindel_core::secrets::Finder;
 use glorfindel_core::store::Store;
 use glorfindel_lookup::config::Config;
 use glorfindel_lookup::core_bridge::{LedgerJournal, resolve_pending};
 use glorfindel_lookup::secrets::{ApiKey, OsStore, SecretStore};
+use glorfindel_lookup::sources::{HashList, Http, VirusTotal};
+use glorfindel_lookup::submit::{self, Consent};
 use glorfindel_lookup::{RequestLog, SourceId, setup};
 
 /// The sources that need a key.
@@ -54,9 +58,32 @@ pub fn check(
         .map_err(|e| Error::io("lookup-requests.jsonl", e))?;
     let journal = LedgerJournal::new(store.clone(), log);
     let setup = setup::build(&config, folder, keys, journal).map_err(failed)?;
+    let mut lines = Vec::new();
+    // The ledger can't be edited unnoticed, and VirusTotal keeps its own count:
+    // take whichever says more was used, so a deleted quota file buys nothing.
+    let midnight = {
+        let now = glorfindel_core::meta::now();
+        now - now.rem_euclid(86_400_000)
+    };
+    for source in setup.engine.source_ids() {
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let used = store.index.requests_since(source.name(), midnight)?;
+        setup
+            .engine
+            .absorb_usage(source, u32::try_from(used).unwrap_or(u32::MAX));
+    }
+    if let Some(virustotal) = &setup.virustotal {
+        match virustotal.quota() {
+            Ok(quota) => {
+                setup.engine.absorb_usage(SourceId::VirusTotal, quota.used);
+                let (used, allowed) = (quota.used, quota.allowed);
+                lines.push(format!("VirusTotal quota: {used} of {allowed} used today"));
+            }
+            Err(e) => lines.push(format!("VirusTotal quota unknown: {e}")),
+        }
+    }
     let results = resolve_pending(&store, &setup.engine, limit)?;
 
-    let mut lines = Vec::new();
     let mut unanswered = !setup.keyless.is_empty();
     for (sha256, report) in &results {
         let store = store.lock().unwrap_or_else(|p| p.into_inner());
@@ -78,4 +105,133 @@ pub fn check(
         ));
     }
     Ok(writeln!(out, "{}", lines.join("\n")).map(|()| u8::from(unanswered)))
+}
+
+/// Add a downloaded hash list to the local database.
+pub fn import_hashes(
+    folder: &Path,
+    file: &Path,
+    name: &str,
+    out: &mut dyn Write,
+) -> Result<io::Result<u8>, Error> {
+    let reader = std::fs::File::open(file)
+        .map(io::BufReader::new)
+        .map_err(|e| Error::io(file, e))?;
+    std::fs::create_dir_all(folder).map_err(|e| Error::io(folder, e))?;
+    let list = HashList::open(&folder.join(setup::HASH_LIST_FILE)).map_err(failed)?;
+    let done = list.import(reader, name).map_err(failed)?;
+    let (added, rejected) = (done.added, done.rejected);
+    Ok(writeln!(out, "{added} hashes added, {rejected} lines rejected.").map(|()| 0))
+}
+
+/// Upload one file to VirusTotal after the person at the keyboard agrees.
+pub fn upload(store: Store, file: &Path, out: &mut dyn Write) -> Result<io::Result<u8>, Error> {
+    let input = io::stdin();
+    // A script or a scheduled job can't consent.
+    if !input.is_terminal() {
+        return Err(failed(
+            "upload only works when a person runs it in a terminal",
+        ));
+    }
+    let key = OsStore
+        .get(SourceId::VirusTotal)
+        .map_err(failed)?
+        .ok_or_else(|| failed("no API key, run: glorfindel set-key virustotal"))?;
+    let http = Http::new(VirusTotal::URL).map_err(failed)?;
+    let virustotal = VirusTotal::new(http, key, 1);
+    upload_with(store, file, &virustotal, &mut input.lock(), out)
+}
+
+fn upload_with(
+    mut store: Store,
+    file: &Path,
+    virustotal: &VirusTotal,
+    answer: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<io::Result<u8>, Error> {
+    let size = std::fs::metadata(file).map_err(|e| Error::io(file, e))?;
+    if !size.is_file() || size.len() > submit::MAX_BYTES {
+        return Err(failed("only ordinary files up to 32 MB can be uploaded"));
+    }
+    let contents = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+    let mut secrets = Finder::default();
+    secrets.update(&contents);
+    if secrets.finish() {
+        return Err(failed(
+            "this file seems to hold a password or key, not uploading",
+        ));
+    }
+    let name = file
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let prompt = format!(
+        "{}\n{} ({} bytes)\nType the word upload to send it: ",
+        submit::WARNING,
+        file.display(),
+        contents.len()
+    );
+    let mut typed = String::new();
+    let asked = write!(out, "{prompt}").and_then(|()| out.flush());
+    asked.map_err(|e| Error::io("output", e))?;
+    answer
+        .read_line(&mut typed)
+        .map_err(|e| Error::io("input", e))?;
+    let Some(consent) = Consent::from_typed(&typed) else {
+        return Ok(writeln!(out, "Not uploaded.").map(|()| 1));
+    };
+    // Recorded before sending, like every other request.
+    store.record(vec![
+        Event::Request {
+            source: SourceId::VirusTotal.name().to_owned(),
+            subject: name.clone(),
+        },
+        Event::Note {
+            text: format!("uploading {name} to VirusTotal with consent"),
+        },
+    ])?;
+    let id = submit::upload(virustotal, &name, &contents, consent).map_err(failed)?;
+    Ok(writeln!(out, "Uploaded. Analysis {id}").map(|()| 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn try_upload(contents: &str, typed: &str) -> (Result<u8, String>, String, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tool.sh");
+        std::fs::write(&file, contents).unwrap();
+        let data = dir.path().join("data");
+        let store = Store::open(&data).unwrap();
+        // Nothing listens here, so an attempted send fails.
+        let http = Http::new("http://127.0.0.1:1").unwrap();
+        let virustotal = VirusTotal::new(http, ApiKey::new("k").unwrap(), 1);
+        let mut out = Vec::new();
+        let code = upload_with(store, &file, &virustotal, &mut typed.as_bytes(), &mut out)
+            .map(|written| written.unwrap())
+            .map_err(|e| e.to_string());
+        let recorded = Store::open(&data).unwrap().head().count;
+        (code, String::from_utf8(out).unwrap(), recorded)
+    }
+
+    #[test]
+    fn declining_sends_and_records_nothing() {
+        let (code, out, recorded) = try_upload("echo hi\n", "no\n");
+        assert_eq!((code, recorded), (Ok(1), 0));
+        assert!(out.contains("cannot be taken back") && out.ends_with("Not uploaded.\n"));
+    }
+
+    #[test]
+    fn files_with_secrets_are_refused_before_asking() {
+        let (code, out, recorded) = try_upload("-----BEGIN PRIVATE KEY-----\n", "upload\n");
+        assert!(code.unwrap_err().contains("password or key"));
+        assert!(out.is_empty() && recorded == 0);
+    }
+
+    #[test]
+    fn an_agreed_upload_is_recorded_before_it_is_sent() {
+        let (code, _, recorded) = try_upload("echo hi\n", "upload\n");
+        assert!(code.is_err());
+        assert_eq!(recorded, 2);
+    }
 }

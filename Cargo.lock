@@ -1583,7 +1583,13 @@ dependencies = [
 name = "glorfindel-tui"
 version = "0.1.0"
 dependencies = [
+ "glorfindel-api",
+ "glorfindel-quarantine",
  "ratatui",
+ "rusqlite",
+ "sysinfo",
+ "tempfile",
+ "tokio",
  "unicode-width",
 ]
 

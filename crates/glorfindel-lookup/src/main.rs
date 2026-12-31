@@ -87,7 +87,9 @@ fn check(hash: &Hash) -> Result<(), String> {
     let config = Config::load("lookup.toml".as_ref()).map_err(|e| text(&e))?;
     let log = RequestLog::open("lookup-requests.jsonl".as_ref()).map_err(|e| text(&e))?;
     let keys = store().ok_or("built without the keyring feature")?;
-    let setup::Setup { engine, keyless } = setup::build(&config, ".".as_ref(), &keys, log)?;
+    let setup::Setup {
+        engine, keyless, ..
+    } = setup::build(&config, ".".as_ref(), &keys, log)?;
     // Someone typing a hash by hand is asking about code, not a document.
     let report = engine.lookup(hash, FileKind::Executable);
     println!(

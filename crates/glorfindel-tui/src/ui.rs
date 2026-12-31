@@ -7,11 +7,11 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::app::{App, Mode, Screen};
-use crate::model::{FileRecord, ScanPhase, Verdict};
+use crate::model::{FileRecord, ScanPhase, Triage, Verdict, date};
 use crate::sanitize::{clean, fit, is_deceptive};
 use crate::source::DataSource;
 
@@ -29,6 +29,7 @@ pub fn colour(v: Verdict) -> Color {
         Verdict::Malicious => Color::Red,
         Verdict::Suspicious | Verdict::Error => Color::Yellow,
         Verdict::NotFound | Verdict::Pending => Color::Magenta,
+        Verdict::SeenBefore | Verdict::KnownSoftware => Color::Cyan,
         Verdict::NotChecked => Color::DarkGray,
         Verdict::NoDetections => Color::Cyan,
         Verdict::KnownGood => Color::Green,
@@ -70,32 +71,17 @@ pub fn draw<S: DataSource>(f: &mut Frame, app: &App<S>) {
     .areas(area);
     draw_header(f, app, header);
     draw_tabs(f, app, tabs);
-    match app.screen {
-        Screen::Scan => draw_scan(f, app, body),
-        Screen::Files => draw_files(f, app, body),
-        Screen::Search => draw_search(f, app, body),
-        Screen::Computers => draw_nodes(f, app, body),
-        Screen::Actions => draw_actions(f, app, body),
+    // No pop-ups: help, details and questions all take their place in the page.
+    match (app.mode, app.screen) {
+        (Mode::Help, _) => draw_help(f, body),
+        (_, Screen::Scan) => draw_home(f, app, body),
+        (Mode::Detail, _) => draw_detail(f, app, body),
+        (_, Screen::Files) => draw_files(f, app, body),
+        (_, Screen::Search) => draw_search(f, app, body),
+        (_, Screen::Computers) => draw_nodes(f, app, body),
+        (_, Screen::Actions) => draw_actions(f, app, body),
     }
     draw_footer(f, app, footer);
-    match app.mode {
-        Mode::Help => popup(f, "Keys", help_lines()),
-        Mode::Detail => {
-            if let Some(file) = app.selected_file() {
-                popup(
-                    f,
-                    "File",
-                    detail_lines(file, area.width.saturating_sub(8) as usize),
-                );
-            }
-        }
-        Mode::ConfirmCancel => popup(
-            f,
-            "Cancel scan?",
-            vec![Line::from("y cancels the scan, any other key keeps it")],
-        ),
-        _ => {}
-    }
 }
 
 fn bold() -> Style {
@@ -103,7 +89,9 @@ fn bold() -> Style {
 }
 
 fn draw_header<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
-    let q = app.source.quota();
+    let quota = app.source.quota().map_or("unknown".to_string(), |q| {
+        format!("{} of {}", q.day_left(), q.day_limit)
+    });
     let leader = app
         .source
         .nodes()
@@ -117,10 +105,8 @@ fn draw_header<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
             Style::new().fg(Color::Yellow),
         ),
         Span::raw(format!(
-            "leader: {}  VT left today: {}/{}",
-            clean(leader),
-            q.day_left(),
-            q.day_limit
+            "server: {}  VT lookups left today: {quota}",
+            clean(leader)
         )),
     ]);
     f.render_widget(Paragraph::new(line), area);
@@ -146,85 +132,356 @@ fn draw_footer<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
     let hint = match (app.mode, app.screen) {
         (Mode::ScanPrompt, _) => "Enter start  Esc back",
         (Mode::SearchInput, _) => "type to search  Enter done  Esc done",
-        (_, Screen::Files) => "Enter details  f filter  / search  ? help  q quit",
-        (_, Screen::Actions) => "Space tick off  ? help  q quit",
-        (_, Screen::Scan) => "s scan  x cancel  Tab next  ? help  q quit",
-        _ => "Tab next  / search  ? help  q quit",
+        (Mode::Detail, _) => "Esc back  Space mark  q back",
+        (Mode::Help, _) => "any key closes this",
+        (Mode::ConfirmCancel, _) => "y yes  any other key no",
+        (_, Screen::Scan) => "s scan  p pause  x cancel  Space mark  Enter details  ? help  q quit",
+        (_, Screen::Files) => "1-5 screens  Space mark  Enter details  f filter  ? help  q quit",
+        (_, Screen::Actions) => "1-5 screens  s scan  Space mark done  ? help  q quit",
+        _ => "1-5 screens  s scan  / search  ? help  q quit",
+    };
+    let message = if app.mode == Mode::ConfirmCancel {
+        Line::styled(
+            "Cancel the scan? y cancels it, any other key keeps it",
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Line::from(clean(&app.message))
     };
     let lines = vec![
-        Line::from(clean(&app.message)),
+        message,
         Line::styled(hint, Style::new().add_modifier(Modifier::DIM)),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_scan<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
-    let [top, bar, counts] = Layout::vertical([
-        Constraint::Length(4),
-        Constraint::Length(3),
-        Constraint::Min(0),
-    ])
-    .areas(area);
-    let scan = app.source.scan();
-    let width = area.width.saturating_sub(12) as usize;
-    let state = match scan.phase {
-        ScanPhase::Idle => "not started",
-        ScanPhase::Running => "running",
-        ScanPhase::Done => "finished",
-        ScanPhase::Cancelled => "cancelled (results are incomplete)",
-    };
-    let lines = if app.mode == Mode::ScanPrompt {
-        vec![
-            Line::from("Folder to scan:"),
-            Line::styled(format!("> {}_", fit(&app.input, width)), bold()),
-        ]
-    } else {
-        vec![
-            Line::from(format!("State:  {state}")),
-            Line::from(format!("Folder: {}", fit(&scan.root, width))),
-            Line::from(format!("Now:    {}", fit(&scan.current, width))),
-        ]
-    };
-    f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title("Scan")),
-        top_fit(top, area),
-    );
-    let label = match scan.files_total {
-        Some(t) => format!("{} / {} files", scan.files_done, t),
-        None => format!("{} files", scan.files_done),
-    };
-    let gauge = Gauge::default()
-        .block(Block::bordered())
-        .ratio(scan.ratio().unwrap_or(0.0))
-        .label(label)
-        .gauge_style(Color::Blue);
-    f.render_widget(gauge, bar);
-    let lines: Vec<Line> = Verdict::ALL
-        .iter()
-        .map(|&v| {
-            let n = app.source.files().iter().filter(|x| x.verdict == v).count();
-            let style = if n > 0 {
-                Style::new().fg(colour(v))
-            } else {
-                Style::new().add_modifier(Modifier::DIM)
-            };
-            Line::styled(format!("{:<14}{n:>7}", v.label()), style)
-        })
-        .collect();
-    // Two columns, so all eight counts fit on a 16-row terminal.
-    let [left, right] =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(counts);
-    let (a, b) = lines.split_at(4);
-    f.render_widget(Paragraph::new(a.to_vec()), left);
-    f.render_widget(Paragraph::new(b.to_vec()), right);
+/// Draws a titled box and returns the space inside it.
+fn panel(f: &mut Frame, area: Rect, title: String) -> Rect {
+    let block = Block::bordered().title(Line::styled(
+        title,
+        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    inner
 }
 
-/// The status box needs three text rows plus borders; take them when there is room.
-fn top_fit(top: Rect, body: Rect) -> Rect {
-    Rect {
-        height: top.height.min(body.height),
-        ..top
+/// A byte count in the largest unit that keeps it readable.
+///
+/// ```
+/// use glorfindel_tui::ui::bytes;
+/// assert_eq!(bytes(512), "512 B");
+/// assert_eq!(bytes(1_572_864), "1.5 MB");
+/// ```
+pub fn bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
     }
+    let mut value = n as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// `label  [#####-----]  detail`, drawn in text so it reads without colour.
+fn meter(label: &str, ratio: f64, detail: &str, width: usize) -> Line<'static> {
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cells = width
+        .saturating_sub(12 + detail.chars().count())
+        .clamp(5, 20);
+    let full = (ratio * cells as f64).round() as usize;
+    let colour = match ratio {
+        r if r >= 0.9 => Color::Red,
+        r if r >= 0.7 => Color::Yellow,
+        _ => Color::Green,
+    };
+    Line::from(vec![
+        Span::raw(format!("{label:<7}")),
+        Span::styled("#".repeat(full), Style::new().fg(colour)),
+        Span::styled("-".repeat(cells - full), Style::new().fg(Color::DarkGray)),
+        Span::raw(format!(" {detail}")),
+    ])
+}
+
+fn draw_system<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let inner = panel(f, area, "This computer".to_string());
+    let width = inner.width as usize;
+    let lines = match app.stats {
+        None => vec![Line::from("Reading this computer...")],
+        Some(s) => {
+            let share = |a: u64, b: u64| a as f64 / b.max(1) as f64;
+            vec![
+                meter(
+                    "CPU",
+                    f64::from(s.cpu_percent) / 100.0,
+                    &format!("{:.0}%", s.cpu_percent),
+                    width,
+                ),
+                meter(
+                    "Memory",
+                    share(s.mem_used, s.mem_total),
+                    &format!("{} of {}", bytes(s.mem_used), bytes(s.mem_total)),
+                    width,
+                ),
+                meter(
+                    "Disk",
+                    share(s.disk_used, s.disk_total),
+                    &format!("{} of {}", bytes(s.disk_used), bytes(s.disk_total)),
+                    width,
+                ),
+                Line::from(format!("Up     {}", uptime(s.uptime_secs))),
+            ]
+        }
+    };
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_network<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let inner = panel(f, area, "Network".to_string());
+    let nodes = app.source.nodes();
+    let online = nodes.iter().filter(|n| n.online).count();
+    let leader = nodes
+        .iter()
+        .find(|n| n.leader)
+        .map_or("none".to_string(), |n| clean(&n.name));
+    let traffic = app.stats.map_or("Down -  Up -".to_string(), |s| {
+        format!(
+            "Down {}/s  Up {}/s",
+            bytes(s.received_per_sec),
+            bytes(s.sent_per_sec)
+        )
+    });
+    let mut lines = vec![
+        Line::from(format!(
+            "Computers {online} of {} online  server {leader}",
+            nodes.len()
+        )),
+        Line::from(traffic),
+        // The network layer does not report these yet; say so rather than guess.
+        Line::styled(
+            "Multicast -  Broadcast -  SNMP -",
+            Style::new().add_modifier(Modifier::DIM),
+        ),
+    ];
+    lines.extend(nodes.iter().map(|n| {
+        let you = if n.you { " (you)" } else { "" };
+        let (state, c) = if n.online {
+            ("online", Color::Green)
+        } else {
+            ("OFFLINE", Color::Red)
+        };
+        Line::from(vec![
+            Span::raw(format!("  {:<14}", fit(&n.name, 13))),
+            Span::styled(state, Style::new().fg(c)),
+            Span::raw(you),
+        ])
+    }));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The dashboard: this computer and the network on top, results underneath.
+fn draw_home<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let top = (area.height / 2)
+        .clamp(5, 12)
+        .min(area.height.saturating_sub(7));
+    let [upper, lower] =
+        Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(area);
+    // Under 80 columns side by side would cut both, so they stack.
+    let halves = [Constraint::Percentage(50), Constraint::Percentage(50)];
+    let [left, right] = if area.width >= 80 {
+        Layout::horizontal(halves).areas(upper)
+    } else {
+        Layout::vertical(halves).areas(upper)
+    };
+    draw_system(f, app, left);
+    draw_network(f, app, right);
+    draw_scanned(f, app, lower);
+}
+
+fn draw_scanned<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let title = match app.filter {
+        Some(v) => format!("Scanned: only {} (Esc shows all)", v.label()),
+        None => "Scanned".to_string(),
+    };
+    let inner = panel(f, area, title);
+    let width = inner.width as usize;
+    if app.mode == Mode::ScanPrompt {
+        let lines = vec![
+            Line::from("Folder to scan:"),
+            Line::styled(
+                format!("> {}_", fit(&app.input, width.saturating_sub(4))),
+                bold(),
+            ),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+    if app.mode == Mode::Detail {
+        if let Some(file) = app.selected_file() {
+            f.render_widget(Paragraph::new(detail_lines(file, width)), inner);
+        }
+        return;
+    }
+    let scan = app.source.scan();
+    if scan.phase == ScanPhase::Idle && app.source.connected() && app.source.files().is_empty() {
+        let welcome = vec![
+            Line::styled("Check your files for known malware.", bold()),
+            Line::from("Only file fingerprints (hashes) are looked up."),
+            Line::from("Your files are never uploaded."),
+            Line::styled("Press s to start.", bold()),
+        ];
+        f.render_widget(Paragraph::new(welcome).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+    let [status, summary, table] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    let state = match scan.phase {
+        ScanPhase::Idle => "Not started",
+        ScanPhase::Running => "Scanning",
+        ScanPhase::Paused => "PAUSED",
+        ScanPhase::Done => "Finished",
+        ScanPhase::Cancelled => "Cancelled (results are incomplete)",
+        ScanPhase::Failed => "Failed (results are incomplete)",
+    };
+    let count = match scan.files_total {
+        Some(total) => format!("{} of {total} files", scan.files_done),
+        None => format!("{} files (still counting)", scan.files_done),
+    };
+    let here = if scan.phase == ScanPhase::Running {
+        &scan.current
+    } else {
+        &scan.root
+    };
+    let lead = format!("{state}: {count}  ");
+    let here = fit(here, width.saturating_sub(lead.chars().count()));
+    f.render_widget(Paragraph::new(format!("{lead}{here}")), status);
+    f.render_widget(Paragraph::new(summary_line(app)), summary);
+    // The strip about the highlighted file only appears when rows can spare it.
+    let strip = if table.height >= 7 && app.selected_file().is_some() {
+        2
+    } else {
+        0
+    };
+    let [table, detail] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(strip)]).areas(table);
+    draw_table(f, app, table);
+    if strip > 0
+        && let Some(file) = app.selected_file()
+    {
+        f.render_widget(Paragraph::new(strip_lines(file, width)), detail);
+    }
+}
+
+/// Where the highlighted file is and what to do about it.
+fn strip_lines(file: &FileRecord, width: usize) -> Vec<Line<'static>> {
+    let h = &file.history;
+    let dates = format!(
+        "  created {}  accessed {}",
+        date(h.created),
+        date(h.accessed)
+    );
+    let path = fit(&file.path, width.saturating_sub(dates.chars().count()));
+    vec![
+        Line::styled(
+            format!("{path}{dates}"),
+            Style::new().add_modifier(Modifier::DIM),
+        ),
+        Line::from(format!("What to do: {}", advice(file.verdict))),
+    ]
+}
+
+fn advice(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Malicious => "Do not open it. Disconnect that computer and remove it.",
+        Verdict::Suspicious => "Do not run it until you know where it came from.",
+        Verdict::KnownGood => "Nothing.",
+        _ => "If you do not recognise it, do not run it.",
+    }
+}
+
+/// Counts of the three kinds, then what to do about them.
+fn summary_line<S: DataSource>(app: &App<S>) -> Line<'static> {
+    // With no list to count, a row of zeros would read as good news.
+    if app.source.files_note().is_some() {
+        return Line::styled(headline(app), bold());
+    }
+    let mut spans = Vec::new();
+    for triage in [Triage::Dirty, Triage::Questionable, Triage::NoDetections] {
+        let n = app
+            .source
+            .files()
+            .iter()
+            .filter(|f| f.verdict.triage() == triage)
+            .count();
+        let n = if app.source.only_flagged() && triage == Triage::NoDetections {
+            "-".to_string()
+        } else {
+            n.to_string()
+        };
+        spans.push(Span::styled(
+            format!("{} {n}  ", triage.label()),
+            Style::new().fg(triage_colour(triage)),
+        ));
+    }
+    spans.push(Span::styled(headline(app), bold()));
+    Line::from(spans)
+}
+
+fn triage_colour(t: Triage) -> Color {
+    match t {
+        Triage::Dirty => Color::Red,
+        Triage::Questionable => Color::Yellow,
+        Triage::NoDetections => Color::Green,
+    }
+}
+
+/// The one line that answers "am I in trouble, and what do I press next?"
+fn headline<S: DataSource>(app: &App<S>) -> String {
+    let scan = app.source.scan();
+    let bad = app
+        .source
+        .files()
+        .iter()
+        .filter(|f| f.verdict == Verdict::Malicious)
+        .count();
+    let done = scan.phase == ScanPhase::Done;
+    let text = if bad > 0 {
+        return format!("{bad} malicious file(s): press 5.");
+    } else if app.source.files_note().is_some() {
+        if scan.flagged > 0 {
+            return format!("{} file(s) flagged; details unavailable.", scan.flagged);
+        }
+        // Nothing listed is not the same as nothing found.
+        if done {
+            "Findings cannot be listed yet. Do not read this as safe."
+        } else {
+            ""
+        }
+    } else if app
+        .source
+        .files()
+        .iter()
+        .any(|f| f.verdict == Verdict::Suspicious)
+    {
+        "Suspicious files found."
+    } else if done {
+        "Nothing flagged, which is not proof of safety."
+    } else {
+        ""
+    };
+    text.to_string()
 }
 
 /// First row to draw so that `selected` stays visible.
@@ -238,21 +495,132 @@ pub fn window_start(selected: usize, height: usize) -> usize {
     selected.saturating_sub(height.saturating_sub(1))
 }
 
-fn file_line(file: &FileRecord, width: usize, selected: bool) -> Line<'static> {
-    let mark = if is_deceptive(&file.path) { "!" } else { " " };
-    let node: String = fit(&file.node, 8);
-    let path = fit(&file.path, width.saturating_sub(27));
+/// Width of the status column.
+const STATUS: usize = 14;
+
+/// Optional columns: heading, width, and the space needed before it is shown.
+/// The order is the order on screen; the threshold decides what goes first.
+const COLUMNS: [(&str, usize, usize); 9] = [
+    ("Why", 15, 70),
+    ("Hits", 5, 70),
+    ("Seen", 5, 90),
+    ("Nodes", 6, 90),
+    ("Last seen", 11, 105),
+    ("Modified", 11, 120),
+    ("Virus name", 18, 140),
+    ("Created", 11, 160),
+    ("Accessed", 11, 160),
+];
+
+/// The file's name without its folders, for either kind of slash.
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+/// `text` cut or padded to exactly `width` terminal cells.
+fn pad(text: &str, width: usize) -> String {
+    let text = fit(text, width.saturating_sub(1));
+    let used = unicode_width::UnicodeWidthStr::width(text.as_str());
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+fn cell(column: &str, file: &FileRecord) -> String {
+    let h = &file.history;
+    let count = |n: Option<u32>| n.map_or("-".to_string(), |n| n.to_string());
+    match column {
+        "Why" => file.verdict.label().to_string(),
+        "Hits" => file
+            .detections
+            .map_or("-".to_string(), |(a, _)| a.to_string()),
+        "Seen" => count(h.seen),
+        "Nodes" => count(h.nodes_seen),
+        "Last seen" => date(h.last_seen),
+        "Modified" => date(h.modified),
+        "Created" => date(h.created),
+        "Accessed" => date(h.accessed),
+        _ if h.names.is_empty() => "-".to_string(),
+        _ => h.names.join(", "),
+    }
+}
+
+/// Columns that fit, and the room left for the file name.
+fn columns(width: usize) -> (Vec<(&'static str, usize)>, usize) {
+    let shown: Vec<_> = COLUMNS
+        .iter()
+        .filter(|c| width >= c.2)
+        .map(|c| (c.0, c.1))
+        .collect();
+    // 4 for the tick box, 2 for the disguised-name mark.
+    let used = 6 + STATUS + shown.iter().map(|c| c.1).sum::<usize>();
+    (shown, width.saturating_sub(used).max(8))
+}
+
+fn heading_line(width: usize) -> Line<'static> {
+    let (shown, name) = columns(width);
+    let mut text = format!("      {}{}", pad("Status", STATUS), pad("Name", name));
+    for (title, w) in shown {
+        text.push_str(&pad(title, w));
+    }
+    Line::styled(text, bold())
+}
+
+fn file_line(file: &FileRecord, width: usize, selected: bool, marked: bool) -> Line<'static> {
+    let (shown, name) = columns(width);
+    let tick = if marked { "[x] " } else { "[ ] " };
+    let disguised = if is_deceptive(&file.path) { "! " } else { "  " };
+    let triage = file.verdict.triage();
+    let mut rest = pad(basename(&file.path), name);
+    for (column, w) in shown {
+        rest.push_str(&pad(&cell(column, file), w));
+    }
     let mut line = Line::from(vec![
+        Span::raw(format!("{tick}{disguised}")),
         Span::styled(
-            format!("{:<14}", file.verdict.label()),
-            Style::new().fg(colour(file.verdict)),
+            pad(triage.label(), STATUS),
+            Style::new().fg(triage_colour(triage)),
         ),
-        Span::raw(format!("{node:<9}{mark} {path}")),
+        Span::raw(rest),
     ]);
     if selected {
         line = line.style(Style::new().add_modifier(Modifier::REVERSED));
     }
     line
+}
+
+/// Heading and the visible rows of the filtered file list.
+fn draw_table<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let [heading, rows] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    f.render_widget(
+        Paragraph::new(heading_line(heading.width as usize)),
+        heading,
+    );
+    let note = app
+        .source
+        .files_note()
+        .map(|n| format!("File list unavailable: {}", clean(n)));
+    let empty = if app.filter.is_some() {
+        "No files with this verdict. Press f for the next filter."
+    } else {
+        "No files yet. Press s to start a scan."
+    };
+    let total = app.rows().len();
+    if total == 0 {
+        let text = note.unwrap_or_else(|| empty.to_string());
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), rows);
+        return;
+    }
+    let height = rows.height as usize;
+    let start = window_start(app.selected, height);
+    let lines: Vec<Line> = (start..total.min(start + height))
+        .map(|i| {
+            let file = &app.source.files()[app.rows()[i]];
+            let marked = app.ticks.marked(file);
+            file_line(file, rows.width as usize, i == app.selected, marked)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), rows);
 }
 
 fn draw_list(
@@ -283,25 +651,18 @@ fn draw_list(
 }
 
 fn draw_files<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let all = if app.source.only_flagged() {
+        "flagged only"
+    } else {
+        "all"
+    };
     let title = format!(
-        "Files: {} ({})",
-        app.filter.map_or("all", Verdict::label),
+        "Files: {} ({})  ! = disguised name",
+        app.filter.map_or(all, Verdict::label),
         app.rows().len()
     );
-    let empty = if app.filter.is_some() {
-        "No files with this verdict. Press f for the next filter."
-    } else {
-        "No files yet. Press s to start a scan."
-    };
-    draw_list(
-        f,
-        area,
-        title,
-        app.rows().len(),
-        app.selected,
-        empty,
-        |i, w| file_line(&app.source.files()[app.rows()[i]], w, i == app.selected),
-    );
+    let inner = panel(f, area, title);
+    draw_table(f, app, inner);
 }
 
 fn draw_search<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
@@ -332,7 +693,10 @@ fn draw_search<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
         app.hits().len(),
         app.selected,
         empty,
-        |i, w| file_line(&app.hits()[i], w, i == app.selected),
+        |i, w| {
+            let file = &app.hits()[i];
+            file_line(file, w, i == app.selected, app.ticks.marked(file))
+        },
     );
 }
 
@@ -364,7 +728,8 @@ fn draw_nodes<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
         "No computers reported. This one is running alone.",
         |i, _| {
             let n = &nodes[i];
-            let role = if n.leader { "LEADER" } else { "member" };
+            let role = if n.leader { "SERVER" } else { "" };
+            let you = if n.you { " (you)" } else { "" };
             let (state, c) = if n.online {
                 ("online", Color::Green)
             } else {
@@ -378,7 +743,12 @@ fn draw_nodes<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
             let mut line = Line::from(vec![
                 Span::raw(format!("{:<12}{role:<8}", fit(&n.name, 11))),
                 Span::styled(format!("{state:<9}"), Style::new().fg(c)),
-                Span::raw(format!("{up:<14}{:>9} files", n.files_hashed)),
+                Span::raw(format!(
+                    "{up:<14}{:>9} files{you}",
+                    n.files_hashed
+                        .filter(|_| n.online)
+                        .map_or("-".to_string(), |n| n.to_string())
+                )),
             ]);
             if i == app.selected {
                 line = line.style(Style::new().add_modifier(Modifier::REVERSED));
@@ -391,11 +761,18 @@ fn draw_nodes<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
 fn draw_actions<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
     let actions = app.actions();
     let left = actions.iter().filter(|a| !app.is_done(a.id)).count();
-    let title = format!("After-actions ({left} left)");
+    let title = format!("To do: {left} left (Space marks done)");
     let empty = match app.source.scan().phase {
         ScanPhase::Done => "Nothing flagged. This does not prove the computer is safe.",
         _ => "Actions appear as the scan finds things.",
     };
+    let note = app.source.files_note().map(|n| {
+        format!(
+            "Cannot list findings: {}. This is not a clean result.",
+            clean(n)
+        )
+    });
+    let empty = note.as_deref().unwrap_or(empty);
     draw_list(
         f,
         area,
@@ -419,18 +796,33 @@ fn help_lines() -> Vec<Line<'static>> {
     [
         "1-5 or Tab   change screen",
         "s            start a scan",
+        "p            pause or carry on",
         "x            cancel the scan",
         "/            search",
         "j k arrows   move; PgUp PgDn g G",
         "Enter        file details",
-        "f            filter files by verdict",
-        "Space        tick off an action",
+        "Space        mark a file for quarantine, or an action done",
+        "f F Esc      next filter, previous filter, show all",
         "q or Ctrl-C  quit",
-        "Any key closes this.",
     ]
     .into_iter()
     .map(Line::from)
     .collect()
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let inner = panel(f, area, "Keys".to_string());
+    let mut lines = help_lines();
+    // Meanings are added only where they all fit.
+    if inner.height as usize > lines.len() + Verdict::ALL.len() {
+        lines.push(Line::from(""));
+        lines.extend(
+            Verdict::ALL
+                .iter()
+                .map(|v| Line::from(format!("{:<15}{}", v.label(), v.meaning()))),
+        );
+    }
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Splits `text` into pieces of at most `width` characters so nothing is hidden.
@@ -443,10 +835,16 @@ fn chunks(text: &str, width: usize) -> Vec<String> {
 }
 
 fn detail_lines(file: &FileRecord, width: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled(
-        file.verdict.label(),
-        Style::new().fg(colour(file.verdict)),
-    )];
+    let triage = file.verdict.triage();
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("{}  ", triage.label()),
+            Style::new()
+                .fg(triage_colour(triage))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(file.verdict.label(), Style::new().fg(colour(file.verdict))),
+    ])];
     if is_deceptive(&file.path) {
         lines.push(Line::styled(
             "WARNING: name hides or reorders characters",
@@ -458,11 +856,38 @@ fn detail_lines(file: &FileRecord, width: usize) -> Vec<Line<'static>> {
         .map_or("no engine counts".to_string(), |(a, b)| {
             format!("{a} of {b} engines")
         });
+    let h = &file.history;
+    let count = |n: Option<u32>| n.map_or("-".to_string(), |n| n.to_string());
+    let names = if h.names.is_empty() {
+        "-".to_string()
+    } else {
+        clean(&h.names.join(", "))
+    };
+    let sha = if file.sha256.is_empty() {
+        "unavailable".to_string()
+    } else {
+        clean(&file.sha256)
+    };
+    // Advice comes early so a short window still shows it.
     let text = [
+        format!("What to do: {}", advice(file.verdict)),
         format!("Path: {}", clean(&file.path)),
-        format!("SHA-256: {}", clean(&file.sha256)),
-        format!("Type: {}", clean(&file.mime)),
+        format!("SHA-256: {sha}"),
         format!("Detections: {found}"),
+        format!("Virus names: {names}"),
+        format!(
+            "Seen {}  Computers {}  Last seen {}",
+            count(h.seen),
+            count(h.nodes_seen),
+            date(h.last_seen)
+        ),
+        format!(
+            "Created {}  Accessed {}  Modified {} (UTC)",
+            date(h.created),
+            date(h.accessed),
+            date(h.modified)
+        ),
+        format!("Type: {}", clean(&file.mime)),
         format!("Source: {}", clean(&file.source)),
         format!("Computer: {}", clean(&file.node)),
     ];
@@ -470,21 +895,12 @@ fn detail_lines(file: &FileRecord, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn popup(f: &mut Frame, title: &str, lines: Vec<Line>) {
-    let area = f.area();
-    let width = area.width.saturating_sub(4).min(90);
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let rect = Rect {
-        x: (area.width - width) / 2,
-        y: (area.height - height) / 2,
-        width,
-        height,
-    };
-    f.render_widget(Clear, rect);
-    f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(title.to_string())),
-        rect,
-    );
+fn draw_detail<S: DataSource>(f: &mut Frame, app: &App<S>, area: Rect) {
+    let inner = panel(f, area, "File (Esc goes back)".to_string());
+    if let Some(file) = app.selected_file() {
+        let lines = detail_lines(file, inner.width as usize);
+        f.render_widget(Paragraph::new(lines), inner);
+    }
 }
 
 #[cfg(test)]
@@ -516,20 +932,13 @@ mod tests {
     }
 
     #[test]
-    fn top_fit_never_exceeds_the_body() {
-        let body = Rect::new(0, 0, 10, 2);
-        assert_eq!(top_fit(Rect::new(0, 0, 10, 4), body).height, 2);
-        assert_eq!(top_fit(Rect::new(0, 0, 10, 1), body).height, 1);
-    }
-
-    #[test]
     fn file_line_marks_deceptive_names_and_selection() {
         let src = SampleSource::finished();
-        let line = file_line(&src.files()[4], 100, true);
+        let line = file_line(&src.files()[4], 100, true, true);
         assert!(line.to_string().contains("! "));
         assert!(line.style.add_modifier.contains(Modifier::REVERSED));
         assert!(
-            !file_line(&src.files()[0], 100, false)
+            !file_line(&src.files()[0], 100, false, false)
                 .to_string()
                 .contains('!')
         );

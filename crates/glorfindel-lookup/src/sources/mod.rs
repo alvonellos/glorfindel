@@ -2,6 +2,8 @@
 
 mod circl;
 pub mod clamav;
+#[cfg(feature = "nsrl")]
+mod hashlist;
 mod http;
 mod malwarebazaar;
 #[cfg(feature = "nsrl")]
@@ -9,11 +11,13 @@ mod nsrl;
 mod virustotal;
 
 pub use circl::Circl;
+#[cfg(feature = "nsrl")]
+pub use hashlist::{HashList, Imported, Stats};
 pub use http::Http;
 pub use malwarebazaar::MalwareBazaar;
 #[cfg(feature = "nsrl")]
 pub use nsrl::Nsrl;
-pub use virustotal::VirusTotal;
+pub use virustotal::{Quota, VirusTotal};
 
 use std::time::Duration;
 

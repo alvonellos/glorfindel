@@ -15,7 +15,12 @@ pub struct Setup {
     pub engine: Engine,
     /// Sources left out for lack of a key. Don't call a result complete.
     pub keyless: Vec<SourceId>,
+    /// The VirusTotal client, if it is in use, for asking about quota.
+    pub virustotal: Option<VirusTotal>,
 }
+
+/// File name of the imported hash lists inside the data folder.
+pub const HASH_LIST_FILE: &str = "hashes.db";
 
 fn limiter(
     state_dir: &Path,
@@ -41,9 +46,18 @@ pub fn build(
     };
     let mut engine = Engine::new(policy).with_log(journal);
     let mut keyless = Vec::new();
+    let mut virustotal = None;
     let key = |id| keys.get(id).map_err(|e| e.to_string());
     let http = |url| Http::new(url).map_err(|e| e.to_string());
 
+    #[cfg(feature = "nsrl")]
+    {
+        let path = state_dir.join(HASH_LIST_FILE);
+        if path.exists() {
+            let list = crate::sources::HashList::open(&path).map_err(|e| e.to_string())?;
+            engine = engine.with_source(list, None);
+        }
+    }
     if let Some(path) = &config.nsrl_database {
         #[cfg(feature = "nsrl")]
         {
@@ -78,12 +92,17 @@ pub fn build(
                 let threshold = config.malicious_threshold;
                 let source = VirusTotal::new(http(VirusTotal::URL)?, k, threshold);
                 let limit = limiter(state_dir, id, &config.virustotal)?;
+                virustotal = Some(source.clone());
                 engine = engine.with_source(source, limit);
             }
             None => keyless.push(id),
         }
     }
-    Ok(Setup { engine, keyless })
+    Ok(Setup {
+        engine,
+        keyless,
+        virustotal,
+    })
 }
 
 #[cfg(test)]
