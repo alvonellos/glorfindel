@@ -1,0 +1,279 @@
+use super::*;
+use std::fs;
+use tempfile::TempDir;
+
+struct Setup {
+    data: TempDir,
+    files: TempDir,
+}
+
+fn setup() -> Setup {
+    let s = Setup {
+        data: tempfile::tempdir().unwrap(),
+        files: tempfile::tempdir().unwrap(),
+    };
+    // Keep the tests away from the real computer's programs.
+    s.settings("discover = false\nhot_folders = []\nexclude = []");
+    s
+}
+
+impl Setup {
+    fn settings(&self, text: &str) {
+        fs::write(self.data.path().join("glorfindel.toml"), text).unwrap();
+    }
+
+    fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> String {
+        let path = self.files.path().join(name);
+        fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn try_run(&self, words: &[&str]) -> Result<(u8, String), Error> {
+        let data = self.data.path().to_str().unwrap();
+        let args = ["glorfindel", "--data-dir", data]
+            .into_iter()
+            .chain(words.iter().copied());
+        let (mut out, mut log) = (Vec::new(), Vec::new());
+        let code = run(Args::parse_from(args), &mut out, &mut log)?;
+        Ok((code, String::from_utf8([log, out].concat()).unwrap()))
+    }
+
+    fn run(&self, words: &[&str]) -> (u8, String) {
+        self.try_run(words).unwrap()
+    }
+
+    fn scan(&self) -> (u8, String) {
+        self.run(&["scan", self.files.path().to_str().unwrap()])
+    }
+}
+
+#[test]
+fn scan_then_ask_about_the_files() {
+    let s = setup();
+    let path = s.write("Invoice.txt", "abc");
+    assert!(s.run(&["status"]).1.contains("never finished"));
+    let (code, text) = s.scan();
+    assert_eq!(code, 0);
+    assert!(text.contains("read         1 files, 3 bytes"), "{text}");
+    let md5 = "900150983cd24fb0d6963f7d28e17f72";
+    for question in [["lookup", md5], ["lookup", &path], ["search", "invoice"]] {
+        let (code, text) = s.run(&question);
+        assert_eq!(code, 0, "{question:?}");
+        assert!(
+            text.contains(md5) && text.contains("verdict  unknown"),
+            "{text}"
+        );
+    }
+    let (_, status) = s.run(&["status"]);
+    assert!(status.contains("files        1 (0 unreadable)"), "{status}");
+    assert!(status.contains("last scan    20"), "{status}");
+    assert_eq!(
+        s.run(&["search", "nowhere"]),
+        (1, "Nothing found.\n".into())
+    );
+    assert_eq!(s.run(&["lookup", "/no/such/file"]).0, 1);
+}
+
+#[test]
+fn an_unfinished_scan_says_so_and_continues() {
+    let s = setup();
+    (0..9).for_each(|i| drop(s.write(&i.to_string(), "x")));
+    let folder = s.files.path().to_str().unwrap().to_owned();
+    let (code, text) = s.run(&["scan", &folder, "--limit", "1"]);
+    assert_eq!(code, 1);
+    assert!(text.contains("Not finished"));
+    assert!(s.run(&["status"]).1.contains("was interrupted"));
+    let (code, text) = s.scan();
+    assert_eq!(code, 0);
+    assert!(text.contains("Continued") && text.contains("merkle root"));
+}
+
+#[test]
+fn suspicious_details_are_pointed_out() {
+    let s = setup();
+    let mut program = vec![0u8; 256];
+    program[..2].copy_from_slice(b"MZ");
+    s.write("holiday.jpg", &program);
+    let key = format!(
+        "#!/bin/sh\nTOKEN={}{}\n",
+        "ghp_", "abcdefghijABCDEFGHIJ0123456789abcdef"
+    );
+    s.write("deploy.sh", key);
+    s.scan();
+    assert!(
+        s.run(&["search", "holiday"])
+            .1
+            .contains("harmless-looking name")
+    );
+    let (_, deploy) = s.run(&["search", "deploy"]);
+    assert!(deploy.contains("seems to hold a password") && !deploy.contains("ghp_"));
+    let (code, list) = s.run(&["candidates"]);
+    assert_eq!(code, 0);
+    let (ask, withheld) = list.split_once("Held back").unwrap();
+    assert!(ask.contains("holiday.jpg") && withheld.contains("deploy.sh"));
+}
+
+#[test]
+fn opinions_are_shown_with_their_source() {
+    let s = setup();
+    s.write("a.exe", "abc");
+    s.scan();
+    let mut store = Store::open(s.data.path()).unwrap();
+    let opinion = glorfindel_core::verdict::Opinion {
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        source: "virustotal".into(),
+        state: glorfindel_core::verdict::State::Malicious,
+        detail: "60 of 72 engines".into(),
+        license: "test".into(),
+        checked: 0,
+    };
+    store
+        .record(vec![glorfindel_core::ledger::Event::Verdict(opinion)])
+        .unwrap();
+    drop(store);
+    let (_, text) = s.run(&["search", "a.exe"]);
+    assert!(
+        text.contains("virustotal: Malicious (60 of 72 engines)"),
+        "{text}"
+    );
+    assert_eq!(s.run(&["candidates"]).0, 1, "already answered");
+}
+
+#[test]
+fn unreadable_files_show_their_problem() {
+    let s = setup();
+    let mut store = Store::open(s.data.path()).unwrap();
+    let reason = glorfindel_core::ledger::SkipReason::CloudOnly;
+    let event = glorfindel_core::ledger::Event::Skipped {
+        path: "/cloudy".into(),
+        reason,
+    };
+    store.record(vec![event]).unwrap();
+    drop(store);
+    assert!(
+        s.run(&["search", "cloudy"])
+            .1
+            .contains("problem  CloudOnly")
+    );
+    assert_eq!(s.run(&["candidates"]).0, 1);
+}
+
+#[test]
+fn similar_files_by_path_or_hash() {
+    let s = setup();
+    let text: String = (0..3000u32).map(|i| format!("{} ", i * i)).collect();
+    let original = s.write("original", &text);
+    s.write("edited", text.replacen("1000000", "tampered", 1));
+    s.scan();
+    let (code, found) = s.run(&["similar", &original]);
+    assert_eq!(code, 0);
+    assert!(
+        found.starts_with("100") && found.contains("edited"),
+        "{found}"
+    );
+    assert_eq!(s.run(&["similar", "3:abcdefgh:x"]).0, 1);
+    assert!(s.try_run(&["similar", "/no/such/file"]).is_err());
+}
+
+#[test]
+fn verify_and_rebuild() {
+    let s = setup();
+    s.write("a", "x");
+    s.scan();
+    let (_, before) = s.run(&["verify"]);
+    assert!(
+        before.contains("intact") && before.contains("records  3"),
+        "{before}"
+    );
+    assert!(s.run(&["rebuild"]).1.contains("from 3 records"));
+    assert_eq!(s.run(&["verify"]).1, before);
+    let ledger = s.data.path().join("ledger/00000000.gfl");
+    let mut bytes = fs::read(&ledger).unwrap();
+    // Leave half a record behind, as a crash would.
+    let half = bytes.len() - 5;
+    bytes.truncate(half);
+    fs::write(&ledger, &bytes).unwrap();
+    assert!(
+        s.try_run(&["status"])
+            .unwrap_err()
+            .to_string()
+            .contains("rebuild")
+    );
+    let (_, text) = s.run(&["rebuild"]);
+    assert!(text.contains("from 2 records"), "{text}");
+    bytes[100] ^= 1;
+    fs::write(&ledger, &bytes).unwrap();
+    assert!(matches!(
+        s.try_run(&["verify"]),
+        Err(Error::LedgerCorrupt { .. })
+    ));
+}
+
+#[test]
+fn a_crash_is_mentioned() {
+    let s = setup();
+    s.scan();
+    let ledger = s.data.path().join("ledger/00000000.gfl");
+    let mut bytes = fs::read(&ledger).unwrap();
+    bytes.extend([9, 0, 0, 0, b'{']);
+    fs::write(&ledger, bytes).unwrap();
+    assert!(s.run(&["status"]).1.contains("cut short"));
+    assert!(!s.run(&["status"]).1.contains("cut short"), "only once");
+}
+
+#[test]
+fn settings_are_written_once_and_checked() {
+    let s = setup();
+    fs::remove_file(s.data.path().join("glorfindel.toml")).unwrap();
+    assert!(s.run(&["config", "--write"]).1.contains("Wrote"));
+    let (_, shown) = s.run(&["config", "--write"]);
+    assert!(shown.starts_with("# ") && shown.contains("rehash_after_days = 30"));
+    s.settings("nonsense = 1");
+    assert!(s.try_run(&["config"]).is_err());
+    let folder = s.files.path().to_str().unwrap();
+    assert!(matches!(
+        s.try_run(&["scan", folder]),
+        Err(Error::Config(_))
+    ));
+}
+
+/// An output that fails the way a closed pipe or a full disk does.
+struct Broken(io::ErrorKind);
+
+impl Write for Broken {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(self.0.into())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_closed_pipe_is_fine_but_a_full_disk_is_not() {
+    let s = setup();
+    let data = s.data.path().to_str().unwrap();
+    let status = || Args::parse_from(["glorfindel", "--data-dir", data, "status"]);
+    let mut closed = Broken(io::ErrorKind::BrokenPipe);
+    assert_eq!(run(status(), &mut closed, &mut io::sink()).unwrap(), 0);
+    let mut full = Broken(io::ErrorKind::StorageFull);
+    assert!(run(status(), &mut full, &mut io::sink()).is_err());
+}
+
+#[test]
+fn dates_are_right_across_leap_years() {
+    for (millis, expected) in [
+        (0, "1970-01-01 00:00:00 UTC"),
+        (951_782_400_000, "2000-02-29 00:00:00 UTC"),
+        (1_798_761_599_999, "2026-12-31 23:59:59 UTC"),
+        (4_107_542_400_000, "2100-03-01 00:00:00 UTC"),
+        (-1, "1969-12-31 23:59:59 UTC"),
+    ] {
+        assert_eq!(date(millis), expected);
+    }
+}
+
+#[test]
+fn there_is_a_default_data_folder() {
+    assert!(default_data_dir().unwrap().ends_with("glorfindel"));
+}
