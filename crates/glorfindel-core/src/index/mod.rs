@@ -528,6 +528,10 @@ fn apply_one(db: &Connection, entry: &Entry) -> Result<()> {
             db.prepare_cached("DELETE FROM file WHERE path = ?1")?
                 .execute([path])?;
         }
+        Event::Priority { path, tier } => {
+            db.prepare_cached("UPDATE file SET tier = ?2 WHERE path = ?1")?
+                .execute(params![path, tier.number()])?;
+        }
         Event::ScanStarted { scan, .. } => {
             db.execute(
                 "INSERT INTO scan (id, started) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",

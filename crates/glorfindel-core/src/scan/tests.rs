@@ -430,3 +430,49 @@ fn a_fault_in_the_scanner_neither_hangs_nor_hides() {
         "only the start and the end"
     );
 }
+
+// The two tests below: 2026-12-31, Claude, from the code review of pull request 1.
+
+#[test]
+fn an_unchanged_program_that_starts_running_moves_up() {
+    let mut s = setup();
+    let me = tidy(&std::env::current_exe().unwrap()).unwrap();
+    let options = Options {
+        roots: vec![me.clone()],
+        ..Options::default()
+    };
+    assert_eq!(s.scan_with(&options).hashed, 1);
+    let stored = |s: &Setup| s.store().index.file(&encode(&me)).unwrap().unwrap();
+    let before = stored(&s);
+    assert_ne!(before.tier, Some(Tier::Running));
+
+    // Looking at running programs is what makes the difference here.
+    s.config.discover = true;
+    let again = s.scan_with(&options);
+    assert_eq!((again.hashed, again.unchanged), (0, 1));
+    let after = stored(&s);
+    assert_eq!(after.tier, Some(Tier::Running));
+    assert_eq!(after.recorded, before.recorded, "it was not read again");
+
+    // The ledger holds it, so a rebuilt index says the same.
+    let events = s.store().head().count;
+    s.scan_with(&options);
+    assert_eq!(s.store().head().count, events + 2, "recorded only once");
+}
+
+#[test]
+fn a_new_exclusion_applies_to_a_scan_that_was_stopped() {
+    let mut s = setup();
+    for i in 0..40 {
+        s.write(&format!("private/f{i}"), format!("{i}"));
+    }
+    let some = Options {
+        limit: Some(5),
+        ..s.options()
+    };
+    assert!(!s.scan_with(&some).finished);
+    s.config.exclude = vec![s.files.path().join("private")];
+    let next = s.scan();
+    assert!(next.finished && !next.resumed);
+    assert_eq!(next.hashed, 0, "queued files are off limits now");
+}

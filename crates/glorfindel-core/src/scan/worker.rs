@@ -31,6 +31,7 @@ pub struct Prior {
     pub meta: Option<FileMeta>,
     pub fast: Option<String>,
     pub problem: Option<SkipReason>,
+    pub tier: Option<Tier>,
     pub recorded: Millis,
 }
 
@@ -40,6 +41,7 @@ impl From<FileRecord> for Prior {
             meta: record.meta,
             fast: record.content.map(|c| c.fast),
             problem: record.problem,
+            tier: record.tier,
             recorded: record.recorded,
         }
     }
@@ -60,7 +62,7 @@ pub enum Outcome {
     /// A folder that could not be opened.
     ClosedFolder,
     /// The file is as it was.
-    Unchanged,
+    Unchanged(Option<Box<Event>>),
     /// The file no longer exists. `known` says whether it was ever recorded.
     Vanished { known: bool },
     /// The file could not be hashed. The event is left out if nothing is new.
@@ -166,7 +168,17 @@ fn hash_file(path: &Path, job: Job, rules: &Rules) -> Outcome {
         Outcome::Unreadable((prior.problem.as_ref() != Some(&reason)).then(|| Box::new(event)))
     };
     match read(path, &prior, rules) {
-        Ok(Read::Unchanged) => Outcome::Unchanged,
+        Ok(Read::Unchanged) => {
+            // A program can start running without changing. Lookups go in the
+            // stored order, so the new urgency has to be stored as well.
+            let moved = prior.tier != Some(job.item.tier);
+            Outcome::Unchanged(moved.then(|| {
+                Box::new(Event::Priority {
+                    path: job.item.path.clone(),
+                    tier: job.item.tier,
+                })
+            }))
+        }
         Ok(Read::Skip(reason)) => skipped(reason),
         Ok(Read::Done {
             meta,
