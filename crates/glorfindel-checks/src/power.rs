@@ -10,6 +10,8 @@ use std::path::Path;
 pub const HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 /// Ultimate Performance, present on some editions; also counts as good.
 pub const ULTIMATE: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+/// Windows' built-in Power saver scheme, which slows a scan badly.
+pub const POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
 
 /// Finds the GUID in `powercfg /getactivescheme` output, in any display language.
 ///
@@ -42,7 +44,15 @@ fn active(runner: &dyn CommandRunner) -> Result<String, String> {
 pub fn check(runner: &dyn CommandRunner) -> Result<Finding, String> {
     let guid = active(runner)?;
     let good = guid == HIGH_PERFORMANCE || guid == ULTIMATE;
-    Ok(if good {
+    Ok(if guid == POWER_SAVER {
+        Finding::new(
+            "power",
+            Severity::Warn,
+            "power plan",
+            "Power saver is active; scans will be slow",
+        )
+        .action("Run glorfindel scan --boost, or choose another power plan")
+    } else if good {
         Finding::new(
             "power",
             Severity::Info,
@@ -56,7 +66,7 @@ pub fn check(runner: &dyn CommandRunner) -> Result<Finding, String> {
             "power plan",
             &format!("active plan is {guid}"),
         )
-        .action("Run glorfindel-checks --set-high-performance")
+        .action("Run glorfindel scan --boost to use High performance while scanning")
     })
 }
 
@@ -81,6 +91,30 @@ pub fn set_high_performance(runner: &dyn CommandRunner, state: &Path) -> Result<
         "switched to High performance; previous plan {before} saved in {}",
         state.display()
     ))
+}
+
+/// Runs `work` on High performance and puts the old plan back afterwards. A plan
+/// that cannot be changed is reported and the work runs anyway.
+pub fn boosted<T>(
+    runner: &dyn CommandRunner,
+    state: &Path,
+    log: &mut dyn Write,
+    work: impl FnOnce() -> T,
+) -> T {
+    // A save left by an earlier `--set-high-performance` is the user's choice; keep it.
+    let had_save = state.exists();
+    match set_high_performance(runner, state) {
+        Ok(message) => drop(writeln!(log, "power: {message}")),
+        Err(e) => drop(writeln!(log, "power: {e}")),
+    }
+    let done = work();
+    if !had_save && state.exists() {
+        match restore(runner, state) {
+            Ok(message) => drop(writeln!(log, "power: {message}")),
+            Err(e) => drop(writeln!(log, "power: could not restore: {e}")),
+        }
+    }
+    done
 }
 
 /// `create_new` makes "do not overwrite the original" atomic. Returns whether it was written.

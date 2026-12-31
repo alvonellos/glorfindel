@@ -116,3 +116,51 @@ fn findings_scrub_subject_and_detail_on_creation() {
         ("password=<redacted>", "token=<redacted>")
     );
 }
+
+// 2026-12-31: one test per leak found by the security audit.
+fn gone(input: &str, secret: &str) {
+    let out = redact(input);
+    assert!(!out.contains(secret), "{input} -> {out}");
+    assert!(out.contains("<redacted>"), "{input} -> {out}");
+}
+
+#[test]
+fn prefixed_secret_flags_are_caught() {
+    gone("app --client-secret=Xy9zz", "Xy9zz");
+    gone("app --access-token Xy9zz go", "Xy9zz");
+}
+
+#[test]
+fn bearer_and_basic_headers_are_caught() {
+    gone(r#"curl -H "Authorization: Bearer Xy9zz" u"#, "Xy9zz");
+    gone("curl -H Authorization: Basic dXNlcjpwdw==", "dXNlcjpwdw");
+}
+
+#[test]
+fn environment_style_names_are_caught() {
+    gone("AWS_SECRET_ACCESS_KEY=Xy9zz app", "Xy9zz");
+    gone("set DB_PASSWORD=Xy9zz", "Xy9zz");
+}
+
+#[test]
+fn positional_passwords_are_caught() {
+    gone(r"net use z: \\srv\share /user:bob hunter2", "hunter2");
+    gone(
+        r"net use \\srv\share /user:corp\bob hunter2 /persistent:no",
+        "hunter2",
+    );
+    gone("net user bob hunter2 /add", "hunter2");
+}
+
+#[test]
+fn quoted_passwords_with_spaces_leave_nothing_behind() {
+    for input in [
+        r#"a --password "correct horse" b"#,
+        r#"a --password="correct horse" b"#,
+        "a /pwd 'correct horse' b",
+    ] {
+        gone(input, "horse");
+        gone(input, "correct");
+        assert!(redact(input).ends_with(" b"), "{}", redact(input));
+    }
+}

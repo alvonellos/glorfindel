@@ -1,8 +1,8 @@
 //! System checks for glorfindel: browsers, startup items, firewall and power plan.
 //!
-//! 2026-12-31 (Claude, for Alex). Design rules, and why:
+//! 2026-12-31 (Claude, for alvonellos). Design rules, and why:
 //! * Parsers are pure functions over text, so Windows and macOS logic is testable on Linux CI.
-//! * Everything is read-only except [`power`], which saves the old plan before changing it.
+//! * Checks are read-only. Only [`power`] and [`guard`] change anything, and both can undo it.
 //! * Passwords, cookies and browsing history are never opened.
 //! * Anything that needs a human ends up in the after-action list ([`report::Report`]).
 //!
@@ -15,9 +15,12 @@
 //! ```
 pub mod browsers;
 pub mod collect;
+pub mod dns;
 pub mod firewall;
+pub mod guard;
 pub mod power;
 pub mod redact;
+pub mod remote;
 pub mod report;
 pub mod runner;
 pub mod startup;

@@ -1,4 +1,4 @@
-# 2026-12-31 (Claude, for Alex): read-only system checks, kept free of the core crates so it can be built and tested alone.
+# 2026-12-31 (Claude, for alvonellos): read-only system checks, kept free of the core crates so it can be built and tested alone.
 [package]
 name = "glorfindel-checks"
 version = "0.1.0"
@@ -11,6 +11,8 @@ description = "Browser, startup, firewall and power checks for glorfindel"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1"
+# Firefox stores its search settings as LZ4.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
 
 # Mirrors the workspace lints, spelled out so the crate also builds on its own.
 [lints.rust]
@@ -19,3 +21,6 @@ missing_docs = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+lz4_flex = "0.11"

@@ -451,3 +451,107 @@ pub fn windows_redirects(json: &str) -> Result<Vec<Finding>, String> {
     }
     Ok(out)
 }
+
+/// A custom DNS-over-HTTPS server in Chromium's `Local State` file.
+pub fn chromium_doh(browser: &str, json: &str) -> Result<Vec<Finding>, String> {
+    const EXPECTED: &[&str] = &[
+        "cloudflare-dns.com",
+        "chrome.cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "one.one.one.one",
+        "dns.google",
+        "dns.quad9.net",
+        "doh.opendns.com",
+        "dns.adguard-dns.com",
+    ];
+    let root: Value = serde_json::from_str(json).map_err(|e| format!("{browser}: {e}"))?;
+    let templates = text(&root, "/dns_over_https/templates").unwrap_or("");
+    Ok(templates
+        .split_whitespace()
+        .filter(|t| !host_of(t).is_some_and(|h| EXPECTED.contains(&h.as_str())))
+        .map(|t| {
+            Finding::new(
+                "dns",
+                Severity::Review,
+                browser,
+                &format!("secure DNS server is {t}"),
+            )
+            .action("Check the browser's secure DNS setting")
+        })
+        .collect())
+}
+
+/// Firefox default search engine from `search.json.mozlz4`: an 8-byte magic,
+/// the unpacked size (little-endian u32), then one LZ4 block.
+pub fn firefox_search(profile: &str, bytes: &[u8]) -> Result<Vec<Finding>, String> {
+    // The size field is untrusted; real files are a few hundred kilobytes.
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let fail = |why: &str| format!("{profile}: {why}");
+    let body = bytes
+        .strip_prefix(b"mozLz40\0")
+        .ok_or_else(|| fail("not a mozLz4 file"))?;
+    let (size, block) = body
+        .split_first_chunk::<4>()
+        .ok_or_else(|| fail("truncated"))?;
+    let size = u32::from_le_bytes(*size) as usize;
+    if size > LIMIT {
+        return Err(fail("unreasonably large"));
+    }
+    let json = lz4_flex::block::decompress(block, size).map_err(|e| fail(&e.to_string()))?;
+    let root: Value = serde_json::from_slice(&json).map_err(|e| fail(&e.to_string()))?;
+    // Newer versions store an id; older ones the engine's name.
+    let wanted =
+        text(&root, "/metaData/defaultEngineId").or_else(|| text(&root, "/metaData/current"));
+    let Some(wanted) = wanted else {
+        return Ok(Vec::new()); // never changed from the built-in default
+    };
+    let engine = root
+        .get("engines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|e| text(e, "/id") == Some(wanted) || text(e, "/_name") == Some(wanted));
+    let Some(engine) = engine else {
+        return Ok(Vec::new());
+    };
+    let built_in = engine.get("_isAppProvided").and_then(Value::as_bool) == Some(true)
+        || engine.get("_isConfigEngine").and_then(Value::as_bool) == Some(true);
+    if built_in {
+        return Ok(Vec::new());
+    }
+    let template = text(engine, "/_urls/0/template").unwrap_or("");
+    Ok(if is_trusted(template) {
+        Vec::new()
+    } else {
+        let name = text(engine, "/_name").unwrap_or(wanted);
+        vec![setting(
+            profile,
+            "default search engine",
+            &format!("{name} {template}"),
+        )]
+    })
+}
+
+/// Safari extensions from `pluginkit -mAvvv -p <point>`: lines such as
+/// `+    com.vendor.app.extension(1.2)`; a leading `-` means switched off.
+pub fn safari_extensions(listing: &str) -> Vec<Finding> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start_matches(['+', '-', '!', ' ', '\t']);
+            let (id, rest) = line.split_once('(')?;
+            let plausible = id.contains('.') && !id.contains(['=', ' ', '/']);
+            (plausible && rest.contains(')')).then(|| id.to_string())
+        })
+        .filter(|id| !id.starts_with("com.apple."))
+        .map(|id| {
+            Finding::new(
+                CHECK,
+                Severity::Review,
+                &format!("Safari: {id}"),
+                "Safari extension installed",
+            )
+            .action("Confirm you use this extension")
+        })
+        .collect()
+}
